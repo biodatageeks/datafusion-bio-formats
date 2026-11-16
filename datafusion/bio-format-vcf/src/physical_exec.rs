@@ -2878,7 +2878,14 @@ impl DisplayAs for VcfExec {
             }
             None => "*".to_string(),
         };
-        write!(f, "VcfExec: projection=[{proj_str}]")
+        let pushdown = datafusion_bio_format_core::partition_balancer::describe_indexed_scan(
+            self.index_path
+                .as_deref()
+                .map(|p| p.rsplit('.').next().unwrap_or("index")),
+            self.partition_assignments.as_deref(),
+            &self.residual_filters,
+        );
+        write!(f, "VcfExec: projection=[{proj_str}]{pushdown}")
     }
 }
 

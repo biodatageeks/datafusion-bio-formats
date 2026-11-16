@@ -219,7 +219,9 @@ pub fn balance_partitions(
         // Determine the splittable range for this region (1-based inclusive coordinates)
         let (eff_start, eff_end) = match (est.region.start, est.region.end, est.contig_length) {
             (Some(s), Some(e), _) if e >= s => (s, e),
-            (_, _, Some(cl)) if cl > 0 => (1u64, cl),
+            // Half-open filter regions (start-only / end-only) are split within their bound,
+            // not from position 1 / up to the contig length.
+            (s, e, Some(cl)) if cl > 0 => (s.unwrap_or(1).max(1), e.unwrap_or(cl)),
             _ => (0, 0), // not splittable
         };
         let can_split = eff_end > 0 && eff_end >= eff_start;
@@ -276,13 +278,15 @@ pub fn balance_partitions(
 
             if remaining <= budget || is_last || !splittable {
                 // Take all remaining bytes: fits in budget, last partition, or can't split
-                // Use end=None for the last sub-region to avoid capping at contig_length —
-                // reads beyond contig_length (if any) would be lost otherwise.
+                // Whole-contig regions: end=None for the last sub-region to avoid capping at
+                // contig_length — reads beyond contig_length (if any) would be lost otherwise.
+                // Bounded (filter-derived) regions keep their explicit end; an open end would
+                // make the last partition scan from `pos` to the end of the contig.
                 let region = if can_split && pos <= eff_end && was_split {
                     GenomicRegion {
                         chrom: est.region.chrom.clone(),
                         start: Some(pos),
-                        end: None,
+                        end: est.region.end,
                         unmapped_tail: false,
                     }
                 } else {
@@ -397,9 +401,99 @@ pub fn balance_partitions(
     partitions
 }
 
+/// Maximum number of contigs listed by [`describe_indexed_scan`] before truncation.
+const DESCRIBE_MAX_CONTIGS: usize = 4;
+
+/// Human-readable summary of an indexed scan for `EXPLAIN` output of the format execs:
+/// ` index=<kind> regions=[chr:start-end, ...] partitions=N filters=[...]`.
+///
+/// Sub-regions produced by [`balance_partitions`] are merged back per contig (min start,
+/// max end; `-` = open bound), so a pushed-down region filter is visible in the plan.
+/// Returns `""` for an unindexed scan without residual filters.
+pub fn describe_indexed_scan(
+    index_kind: Option<&str>,
+    assignments: Option<&[PartitionAssignment]>,
+    residual_filters: &[datafusion::logical_expr::Expr],
+) -> String {
+    let mut out = String::new();
+    if let (Some(kind), Some(assignments)) = (index_kind, assignments) {
+        // (chrom, min start, max end) in first-appearance order; None = open bound.
+        let mut merged: Vec<(String, Option<u64>, Option<u64>)> = Vec::new();
+        for r in assignments
+            .iter()
+            .flat_map(|a| a.regions.iter())
+            .filter(|r| !r.unmapped_tail)
+        {
+            match merged.iter_mut().find(|m| m.0 == r.chrom) {
+                Some(m) => {
+                    m.1 = match (m.1, r.start) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        _ => None,
+                    };
+                    m.2 = match (m.2, r.end) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                }
+                None => merged.push((r.chrom.clone(), r.start, r.end)),
+            }
+        }
+        let fmt_bound = |b: Option<u64>| b.map_or_else(|| "-".to_string(), |v| v.to_string());
+        let mut parts: Vec<String> = merged
+            .iter()
+            .take(DESCRIBE_MAX_CONTIGS)
+            .map(|(c, s, e)| match (s, e) {
+                (None, None) => c.clone(),
+                _ => format!("{c}:{}-{}", fmt_bound(*s), fmt_bound(*e)),
+            })
+            .collect();
+        if merged.len() > DESCRIBE_MAX_CONTIGS {
+            parts.push(format!("... ({} contigs)", merged.len()));
+        }
+        out.push_str(&format!(
+            ", index={kind}, regions=[{}], partitions={}",
+            parts.join(", "),
+            assignments.len()
+        ));
+    }
+    if !residual_filters.is_empty() {
+        let filters: Vec<String> = residual_filters.iter().map(|e| e.to_string()).collect();
+        out.push_str(&format!(", filters=[{}]", filters.join(", ")));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_describe_indexed_scan_merges_sub_regions() {
+        use datafusion::logical_expr::{col, lit};
+        let sub = |s: u64, e: u64| GenomicRegion {
+            chrom: "1".to_string(),
+            start: Some(s),
+            end: Some(e),
+            unmapped_tail: false,
+        };
+        let assignments = vec![
+            PartitionAssignment {
+                regions: vec![sub(1_000_000, 1_400_000)],
+                total_estimated_bytes: 1,
+            },
+            PartitionAssignment {
+                regions: vec![sub(1_400_001, 2_000_000)],
+                total_estimated_bytes: 1,
+            },
+        ];
+        let filters = vec![col("chrom").eq(lit("1"))];
+        let s = describe_indexed_scan(Some("tbi"), Some(&assignments), &filters);
+        assert_eq!(
+            s,
+            ", index=tbi, regions=[1:1000000-2000000], partitions=2, filters=[chrom = Utf8(\"1\")]"
+        );
+        assert_eq!(describe_indexed_scan(None, None, &[]), "");
+    }
 
     fn region(chrom: &str) -> GenomicRegion {
         GenomicRegion {
@@ -1146,6 +1240,80 @@ mod tests {
             max_scaffolds <= 8,
             "Max scaffolds on one partition = {max_scaffolds}, expected <= 8. Distribution: {scaffold_per_partition:?}"
         );
+    }
+
+    /// A bounded filter region (chr:1M-2M) split across many partitions must keep its
+    /// explicit end on the last sub-region. An open end turns the last partition into
+    /// a scan from the split point to the end of the contig (Q2 regression: 45 s
+    /// instead of sub-second on Ensembl chr1).
+    #[test]
+    fn test_bounded_region_split_keeps_explicit_end() {
+        let span: u64 = 16384;
+        let bins: Vec<u64> = (0..15_000).map(|i| i * span + 1).collect();
+        let est = RegionSizeEstimate {
+            region: GenomicRegion {
+                chrom: "1".to_string(),
+                start: Some(1_000_000),
+                end: Some(2_000_000),
+                unmapped_tail: false,
+            },
+            estimated_bytes: 1_000_000,
+            contig_length: Some(248_956_422),
+            unmapped_count: 0,
+            nonempty_bin_positions: bins,
+            leaf_bin_span: span,
+        };
+        let result = balance_partitions(vec![est], 24);
+        assert!(result.len() > 1, "expected the region to be split");
+        let regions: Vec<&GenomicRegion> = result.iter().flat_map(|p| p.regions.iter()).collect();
+        for r in &regions {
+            let (s, e) = (r.start.unwrap(), r.end.expect("sub-region must be bounded"));
+            assert!(
+                s >= 1_000_000 && e <= 2_000_000 && s <= e,
+                "sub-region {s}-{e} outside 1M-2M"
+            );
+        }
+        // Sub-regions tile the region exactly: contiguous, first start and last end preserved.
+        assert_eq!(regions.first().unwrap().start, Some(1_000_000));
+        assert_eq!(regions.last().unwrap().end, Some(2_000_000));
+        for w in regions.windows(2) {
+            assert_eq!(w[0].end.unwrap() + 1, w[1].start.unwrap());
+        }
+    }
+
+    /// A start-only region (pos >= 900000) is split from its start, never from position 1,
+    /// and keeps the open end.
+    #[test]
+    fn test_start_only_region_split_starts_at_bound() {
+        let est = RegionSizeEstimate {
+            region: GenomicRegion {
+                chrom: "chr1".to_string(),
+                start: Some(900_000),
+                end: None,
+                unmapped_tail: false,
+            },
+            estimated_bytes: 1000,
+            contig_length: Some(1_000_000),
+            unmapped_count: 0,
+            nonempty_bin_positions: Vec::new(),
+            leaf_bin_span: 0,
+        };
+        let result = balance_partitions(vec![est], 4);
+        let regions: Vec<&GenomicRegion> = result.iter().flat_map(|p| p.regions.iter()).collect();
+        assert!(regions.len() > 1);
+        assert_eq!(regions.first().unwrap().start, Some(900_000));
+        assert!(regions.iter().all(|r| r.start.unwrap() >= 900_000));
+        assert_eq!(regions.last().unwrap().end, None);
+    }
+
+    /// Whole-contig regions keep the open end on the last sub-region (records beyond a
+    /// declared contig length must not be lost).
+    #[test]
+    fn test_unbounded_region_split_keeps_open_end() {
+        let result = balance_partitions(vec![estimate("chr1", 1000, Some(1_000_000))], 4);
+        let regions: Vec<&GenomicRegion> = result.iter().flat_map(|p| p.regions.iter()).collect();
+        assert!(regions.len() > 1);
+        assert_eq!(regions.last().unwrap().end, None);
     }
 }
 

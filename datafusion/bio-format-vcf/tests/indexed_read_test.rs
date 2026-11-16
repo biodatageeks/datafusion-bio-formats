@@ -414,3 +414,45 @@ async fn test_vcf_contigs_indexed_metadata_csi() -> datafusion::error::Result<()
 
     Ok(())
 }
+
+/// Test: a bounded region split across many partitions stays bounded, and EXPLAIN shows the
+/// pushed-down region + residual filters in the scan node (regression: the last sub-region
+/// used to be open-ended, scanning to the end of the contig).
+#[tokio::test]
+async fn test_vcf_bounded_region_explain_and_count() -> datafusion::error::Result<()> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
+    let provider = VcfTableProvider::new(
+        "tests/multi_chrom_large.vcf.gz".to_string(),
+        Some(Vec::new()),
+        None,
+        None,
+        false, // 1-based
+    )?;
+    ctx.register_table("vcf", Arc::new(provider))?;
+    let sql = "SELECT count(*) FROM vcf WHERE chrom = '21' AND start BETWEEN 5100000 AND 5200000";
+
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let text = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    let scan = text
+        .lines()
+        .find(|l| l.contains("VcfExec"))
+        .expect("VcfExec in plan")
+        .to_string();
+    assert!(
+        scan.contains("index=tbi, regions=[21:5100000-5200000]"),
+        "scan must show the bounded indexed region: {scan}"
+    );
+    assert!(
+        scan.contains("filters=["),
+        "scan must show residual filters: {scan}"
+    );
+    assert!(
+        !scan.contains("partitions=1,"),
+        "region should be split across partitions: {scan}"
+    );
+
+    assert_eq!(count_value(&ctx, sql).await, 1001);
+    Ok(())
+}
