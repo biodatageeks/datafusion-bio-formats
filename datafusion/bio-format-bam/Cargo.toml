@@ -31,6 +31,8 @@ noodles-core = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a
 noodles-csi = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
 
 [dev-dependencies]
+# Tests and examples use SessionContext::sql.
+datafusion = { workspace = true, features = ["sql"] }
 tempfile = "3.10"
 
 [[example]]

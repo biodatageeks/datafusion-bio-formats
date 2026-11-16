@@ -9,7 +9,7 @@ homepage.workspace = true
 edition.workspace = true
 
 [dependencies]
-datafusion.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
 tokio.workspace = true
 async-stream.workspace = true
 datafusion-bio-format-core = { path = "../bio-format-core" }

@@ -13,7 +13,7 @@ readme = "README.md"
 async-stream.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-datafusion.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
 datafusion-bio-format-core = { path = "../bio-format-core" }
 flate2.workspace = true
 futures.workspace = true

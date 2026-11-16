@@ -15,7 +15,7 @@ async-trait.workspace = true
 log.workspace = true
 blake3 = "1.8"
 bytes.workspace = true
-datafusion.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
 datafusion-bio-format-core = { path = "../bio-format-core" }
 flate2.workspace = true
 libdeflater.workspace = true

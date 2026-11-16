@@ -28,5 +28,7 @@ serde_json.workspace = true
 strum = { version = "0.26.3", features = ["derive"] }
 
 [dev-dependencies]
+# Tests and examples use SessionContext::sql.
+datafusion = { workspace = true, features = ["sql"] }
 tempfile = "3.10.1"
 flate2.workspace = true
