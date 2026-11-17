@@ -154,34 +154,61 @@ async fn test_bgzf_parallel_with_limit() {
     );
 }
 
+/// Partition count of the FastqExec node in a physical plan.
+fn fastq_scan_partitions(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> usize {
+    if plan.name() == "FastqExec" {
+        return plan.properties().partitioning.partition_count();
+    }
+    plan.children()
+        .iter()
+        .map(|c| fastq_scan_partitions(c))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Without a `.gzi`, BGZF FASTQ is still split on BGZF block boundaries (found by scanning
+/// the block headers): partitions follow target_partitions (capped by the 10 data blocks)
+/// and every record is read exactly once.
 #[tokio::test]
-async fn test_bgzf_no_gzi_falls_back_to_sequential() {
+async fn test_bgzf_no_gzi_splits_on_block_headers() {
     let tmp_dir = TempDir::new().unwrap();
     let tmp_path = tmp_dir.path().join("test_no_gzi.fastq.bgz");
 
     // Copy the .bgz file to a temp location without the .gzi
     let src = format!("{}/data/sample.fastq.bgz", env!("CARGO_MANIFEST_DIR"));
     std::fs::copy(&src, &tmp_path).expect("Failed to copy test file");
+    let path = tmp_path.to_str().unwrap().to_string();
 
-    let config = SessionConfig::new().with_target_partitions(4);
-    let ctx = SessionContext::new_with_config(config);
+    let sql = "SELECT count(*), count(DISTINCT name), sum(length(sequence)) FROM fastq";
+    let mut baseline = None;
+    for partitions in 1..=12 {
+        let config = SessionConfig::new().with_target_partitions(partitions);
+        let ctx = SessionContext::new_with_config(config);
+        let provider =
+            FastqTableProvider::new(path.clone(), None).expect("Failed to create provider");
+        ctx.register_table("fastq", Arc::new(provider))
+            .expect("Failed to register table");
 
-    let provider = FastqTableProvider::new(tmp_path.to_str().unwrap().to_string(), None)
-        .expect("Failed to create provider");
-    ctx.register_table("fastq", Arc::new(provider))
-        .expect("Failed to register table");
-
-    let df = ctx
-        .sql("SELECT name FROM fastq")
-        .await
-        .expect("Failed to execute query");
-    let batches = df.collect().await.expect("Failed to collect results");
-
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-    assert_eq!(
-        total_rows, 2000,
-        "Sequential fallback should still read all 2000 rows"
-    );
+        let df = ctx.sql(sql).await.expect("Failed to execute query");
+        let plan = df.clone().create_physical_plan().await.unwrap();
+        assert_eq!(
+            fastq_scan_partitions(&plan),
+            partitions.min(10),
+            "scan partitions for target {partitions}"
+        );
+        let batches = df.collect().await.expect("Failed to collect results");
+        let row = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .unwrap()
+            .to_string();
+        assert!(
+            row.matches("| 2000 ").count() >= 2,
+            "2000 reads, all distinct: {row}"
+        );
+        match &baseline {
+            None => baseline = Some(row),
+            Some(base) => assert_eq!(&row, base, "target {partitions} differs from 1"),
+        }
+    }
 }
 
 /// Guard for the issue #212 fold refactor: the exact set of (name, sequence,
