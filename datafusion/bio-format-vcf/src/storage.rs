@@ -864,19 +864,61 @@ impl VcfReader {
     }
 }
 
+/// A `Send + Sync` binning index (TBI or CSI) for bgzipped VCF files.
+pub type VcfIndex = Box<dyn noodles_csi::BinningIndex + Send + Sync>;
+
+/// Concrete VCF index, kept un-erased so size estimation can inspect bins.
+pub enum VcfIndexKind {
+    /// Tabix (`.tbi`) index.
+    Tabix(noodles_tabix::Index),
+    /// Coordinate-sorted (`.csi`) index, e.g. from `bcftools index -c`.
+    Csi(noodles_csi::Index),
+}
+
+impl VcfIndexKind {
+    /// Erase the concrete index type.
+    pub fn into_binning_index(self) -> VcfIndex {
+        match self {
+            VcfIndexKind::Tabix(i) => Box::new(i),
+            VcfIndexKind::Csi(i) => Box::new(i),
+        }
+    }
+}
+
+/// Read a VCF index (TBI or CSI).
+///
+/// The sidecar extension selects the preferred format (`.csi` -> CSI, anything
+/// else -> TBI); if that fails the other format is tried, so an explicitly
+/// supplied index with an unconventional name still works.
+pub fn read_vcf_index_kind(index_path: &str) -> Result<VcfIndexKind, Error> {
+    let csi_first = index_path.to_ascii_lowercase().ends_with(".csi");
+    let read_tbi = || noodles_tabix::fs::read(index_path).map(VcfIndexKind::Tabix);
+    let read_csi = || noodles_csi::fs::read(index_path).map(VcfIndexKind::Csi);
+    if csi_first {
+        read_csi().or_else(|e| read_tbi().map_err(|_| e))
+    } else {
+        read_tbi().or_else(|e| read_csi().map_err(|_| e))
+    }
+}
+
+/// Read a VCF index (TBI or CSI) as a `Send + Sync` trait object.
+pub fn read_vcf_index(index_path: &str) -> Result<VcfIndex, Error> {
+    read_vcf_index_kind(index_path).map(VcfIndexKind::into_binning_index)
+}
+
 /// A local indexed VCF reader for region-based queries.
 ///
-/// Holds a plain BGZF-backed VCF reader plus a concrete tabix index to support
-/// random-access queries. This is used when an index file is available and genomic
-/// region filters are present.
+/// Holds a plain BGZF-backed VCF reader plus a `Send + Sync` binning index (TBI or
+/// CSI) to support random-access queries. This is used when an index file is
+/// available and genomic region filters are present.
 ///
 /// Unlike noodles' `IndexedReader` (which stores the index as a non-`Send`
-/// `Box<dyn BinningIndex>`), this keeps the concrete `noodles_tabix::Index` so the
-/// reader is `Send`. That lets the indexed scan decode inline on the consuming tokio
-/// worker via `async_stream::try_stream!` instead of a dedicated reader thread.
+/// `Box<dyn BinningIndex>`), the index here is `Send + Sync`, so the indexed scan
+/// can decode inline on the consuming tokio worker via `async_stream::try_stream!`
+/// instead of a dedicated reader thread.
 pub struct IndexedVcfReader {
     reader: vcf::io::Reader<noodles_bgzf::io::Reader<File>>,
-    index: noodles_tabix::Index,
+    index: VcfIndex,
     header: vcf::Header,
 }
 
@@ -887,7 +929,7 @@ impl IndexedVcfReader {
     /// * `file_path` - Path to the BGZF-compressed VCF file (.vcf.gz)
     /// * `index_path` - Path to the TBI or CSI index file
     pub fn new(file_path: &str, index_path: &str) -> Result<Self, std::io::Error> {
-        let index = noodles_tabix::fs::read(index_path)?;
+        let index = read_vcf_index(index_path)?;
         let inner = noodles_bgzf::io::Reader::new(File::open(file_path)?);
         let mut reader = vcf::io::Reader::new(inner);
         let header = read_vcf_header(&mut reader)?;
@@ -923,15 +965,33 @@ impl IndexedVcfReader {
     }
 }
 
-/// Estimate compressed byte sizes per region from a TBI (tabix) index.
+fn fallback_size_estimates(
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
+    use datafusion_bio_format_core::partition_balancer::RegionSizeEstimate;
+    regions
+        .iter()
+        .map(|r| RegionSizeEstimate {
+            region: r.clone(),
+            estimated_bytes: 1,
+            contig_length: None,
+            unmapped_count: 0,
+            nonempty_bin_positions: Vec::new(),
+            leaf_bin_span: 0,
+        })
+        .collect()
+}
+
+/// Estimate compressed byte sizes per region from a VCF index (TBI or CSI).
 ///
-/// For each region, this reads the tabix index and finds the min/max compressed
+/// For each region, this reads the index and finds the min/max compressed
 /// byte offsets across all bins for the corresponding reference sequence. The
 /// difference gives a rough estimate of how many compressed bytes that region spans.
+/// Despite the historical name, CSI indexes (any `min_shift`/`depth`) are supported.
 ///
 /// # Arguments
 ///
-/// * `index_path` - Path to the TBI index file
+/// * `index_path` - Path to the TBI or CSI index file
 /// * `regions` - Genomic regions to estimate sizes for
 /// * `contig_names` - Contig names from the VCF header (in order)
 /// * `contig_lengths` - Contig lengths from the VCF header (for sub-region splitting)
@@ -941,26 +1001,53 @@ pub fn estimate_sizes_from_tbi(
     contig_names: &[String],
     contig_lengths: &[u64],
 ) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
+    match read_vcf_index_kind(index_path) {
+        Ok(VcfIndexKind::Tabix(index)) => {
+            estimate_sizes_from_binning_index(&index, regions, contig_names, contig_lengths)
+        }
+        Ok(VcfIndexKind::Csi(index)) => {
+            estimate_sizes_from_binning_index(&index, regions, contig_names, contig_lengths)
+        }
+        Err(e) => {
+            log::debug!("Failed to read VCF index for size estimation: {e}");
+            fallback_size_estimates(regions)
+        }
+    }
+}
+
+/// Format-neutral alias of [`estimate_sizes_from_tbi`] (TBI or CSI).
+pub fn estimate_sizes_from_index(
+    index_path: &str,
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+    contig_names: &[String],
+    contig_lengths: &[u64],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
+    estimate_sizes_from_tbi(index_path, regions, contig_names, contig_lengths)
+}
+
+/// First bin id of binning level `level` (0 = root): (8^level - 1) / 7.
+fn level_first_bin(level: u32) -> usize {
+    ((1usize << (3 * level)) - 1) / 7
+}
+
+fn estimate_sizes_from_binning_index<I>(
+    index: &noodles_csi::binning_index::index::Index<I>,
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+    contig_names: &[String],
+    contig_lengths: &[u64],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate>
+where
+    I: noodles_csi::binning_index::index::reference_sequence::index::Index,
+{
     use datafusion_bio_format_core::partition_balancer::RegionSizeEstimate;
     use noodles_csi::binning_index::BinningIndex;
 
-    let index = match noodles_tabix::fs::read(index_path) {
-        Ok(idx) => idx,
-        Err(e) => {
-            log::debug!("Failed to read TBI index for size estimation: {e}");
-            return regions
-                .iter()
-                .map(|r| RegionSizeEstimate {
-                    region: r.clone(),
-                    estimated_bytes: 1,
-                    contig_length: None,
-                    unmapped_count: 0,
-                    nonempty_bin_positions: Vec::new(),
-                    leaf_bin_span: 0,
-                })
-                .collect();
-        }
-    };
+    // TBI always uses min_shift=14, depth=5 (same as BAI); CSI carries its own.
+    let min_shift = u32::from(index.min_shift());
+    let depth = u32::from(index.depth());
+    let leaf_first = level_first_bin(depth);
+    let leaf_last = level_first_bin(depth + 1) - 1;
+    let leaf_span = 1u64 << min_shift;
 
     // Prefer index header reference names for chrom -> ref_idx mapping.
     // This avoids positional mismatches when schema/header contigs contain
@@ -1009,8 +1096,8 @@ pub fn estimate_sizes_from_tbi(
                         .copied()
                         .filter(|&idx| idx < index.reference_sequences().len())
                 });
-            let estimated_bytes = ref_idx
-                .and_then(|idx| index.reference_sequences().get(idx))
+            let ref_seq = ref_idx.and_then(|idx| index.reference_sequences().get(idx));
+            let estimated_bytes = ref_seq
                 .map(|ref_seq| {
                     let mut min_offset = u64::MAX;
                     let mut max_offset = 0u64;
@@ -1027,20 +1114,14 @@ pub fn estimate_sizes_from_tbi(
                 .unwrap_or(1);
 
             // Collect non-empty leaf bin positions for data-aware splitting.
-            // TBI uses the same binning scheme as BAI (min_shift=14, depth=5).
-            const TBI_LEAF_FIRST: usize = 4681;
-            const TBI_LEAF_LAST: usize = 37448;
-            const TBI_LEAF_SPAN: u64 = 16384;
-
-            let mut nonempty_bin_positions: Vec<u64> = ref_idx
-                .and_then(|idx| index.reference_sequences().get(idx))
+            let mut nonempty_bin_positions: Vec<u64> = ref_seq
                 .map(|ref_seq| {
                     ref_seq
                         .bins()
                         .keys()
                         .copied()
-                        .filter(|&bin_id| (TBI_LEAF_FIRST..=TBI_LEAF_LAST).contains(&bin_id))
-                        .map(|bin_id| ((bin_id - TBI_LEAF_FIRST) as u64) * TBI_LEAF_SPAN + 1)
+                        .filter(|&bin_id| (leaf_first..=leaf_last).contains(&bin_id))
+                        .map(|bin_id| ((bin_id - leaf_first) as u64) * leaf_span + 1)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1053,47 +1134,33 @@ pub fn estimate_sizes_from_tbi(
                     // First try leaf bins (finest granularity).
                     nonempty_bin_positions
                         .last()
-                        .map(|&max_pos| max_pos + TBI_LEAF_SPAN - 1)
+                        .map(|&max_pos| max_pos + leaf_span - 1)
                 })
                 .or_else(|| {
                     // Fall back to any bin level to infer length when only
                     // higher-level bins are populated (common for small
                     // coordinate ranges that don't reach leaf bins).
-                    // BAI binning levels: offsets [0, 1, 9, 73, 585, 4681]
-                    // with spans [2^29, 2^26, 2^23, 2^20, 2^17, 2^14].
-                    const LEVEL_OFFSETS: [(usize, u64); 6] = [
-                        (0, 1 << 29),
-                        (1, 1 << 26),
-                        (9, 1 << 23),
-                        (73, 1 << 20),
-                        (585, 1 << 17),
-                        (4681, 1 << 14),
-                    ];
-                    ref_idx
-                        .and_then(|idx| index.reference_sequences().get(idx))
-                        .and_then(|ref_seq| {
-                            ref_seq
-                                .bins()
-                                .keys()
-                                .copied()
-                                .filter_map(|bin_id| {
-                                    LEVEL_OFFSETS.iter().rev().find_map(|&(offset, span)| {
-                                        if bin_id >= offset
-                                            && bin_id
-                                                < LEVEL_OFFSETS
-                                                    .iter()
-                                                    .find(|&&(o, _)| o > offset)
-                                                    .map_or(37449, |&(o, _)| o)
-                                        {
-                                            let idx_in_level = (bin_id - offset) as u64;
-                                            Some((idx_in_level + 1) * span)
-                                        } else {
-                                            None
-                                        }
-                                    })
+                    // Level l starts at bin (8^l-1)/7 and each bin spans
+                    // 2^(min_shift + 3*(depth-l)) bases.
+                    ref_seq.and_then(|ref_seq| {
+                        ref_seq
+                            .bins()
+                            .keys()
+                            .copied()
+                            .filter_map(|bin_id| {
+                                (0..=depth).find_map(|level| {
+                                    let first = level_first_bin(level);
+                                    let next = level_first_bin(level + 1);
+                                    if (first..next).contains(&bin_id) {
+                                        let span = 1u64 << (min_shift + 3 * (depth - level));
+                                        Some(((bin_id - first) as u64 + 1) * span)
+                                    } else {
+                                        None
+                                    }
                                 })
-                                .max()
-                        })
+                            })
+                            .max()
+                    })
                 });
 
             RegionSizeEstimate {
@@ -1102,7 +1169,7 @@ pub fn estimate_sizes_from_tbi(
                 contig_length,
                 unmapped_count: 0,
                 nonempty_bin_positions,
-                leaf_bin_span: TBI_LEAF_SPAN,
+                leaf_bin_span: leaf_span,
             }
         })
         .collect()
