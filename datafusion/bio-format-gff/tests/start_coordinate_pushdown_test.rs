@@ -79,5 +79,12 @@ async fn start_in_list_pushdown_uses_output_coordinates() -> Result<()> {
         vec![lit(999u32), lit(1049u32), lit(1749u32), lit(1799u32)],
         false,
     );
-    assert_start_pushdown_matches_post_scan("tests/multi_chrom.gff3.gz", true, predicate, 6).await
+    assert_start_pushdown_matches_post_scan("tests/multi_chrom.gff3.gz", true, predicate, 6)
+        .await?;
+
+    let predicate = col("start").in_list(
+        vec![lit(1000u32), lit(1050u32), lit(1750u32), lit(1800u32)],
+        false,
+    );
+    assert_start_pushdown_matches_post_scan("tests/multi_chrom.gff3.gz", false, predicate, 6).await
 }
