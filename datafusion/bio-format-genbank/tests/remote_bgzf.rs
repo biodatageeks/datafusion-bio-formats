@@ -1,4 +1,4 @@
-use datafusion::arrow::array::AsArray;
+use datafusion::arrow::{array::AsArray, record_batch::RecordBatch};
 use datafusion::{catalog::TableProvider, physical_plan::ExecutionPlanProperties, prelude::*};
 use datafusion_bio_format_genbank::GenBankTableProvider;
 use noodles_bgzf as bgzf;
@@ -30,6 +30,89 @@ fn fixture(padding: usize, first_extra: usize) -> (Vec<u8>, Vec<u8>) {
     (writer.finish().unwrap(), index)
 }
 
+fn bad_probe_index(index: &[u8]) -> Vec<u8> {
+    // The last entry still validates, but the probe starts inside an intermediate block.
+    let mut bad = index.to_vec();
+    for entry in bad[8..].chunks_exact_mut(16).take(14).skip(6) {
+        let physical = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        entry[..8].copy_from_slice(&(physical + 1).to_le_bytes());
+    }
+    bad
+}
+
+fn corrupt_probe_block(data: &[u8], index: &[u8]) -> Vec<u8> {
+    let block = u64::from_le_bytes(index[8 + 6 * 16..16 + 6 * 16].try_into().unwrap());
+    let mut corrupt = data.to_vec();
+    corrupt[block as usize] = 0;
+    corrupt
+}
+
+fn assert_record_names(batches: &[RecordBatch], case: &str) {
+    let mut names: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| batch.column(0).as_string::<i32>().iter().flatten())
+        .collect();
+    names.sort_unstable();
+    let expected: Vec<_> = ["R", "S"]
+        .into_iter()
+        .flat_map(|prefix| (0..16).map(move |i| format!("{prefix}{i:02}")))
+        .collect();
+    assert_eq!(names, expected, "{case}");
+}
+
+#[tokio::test]
+async fn local_bgzf_reads_all_records_with_an_unusable_gzi() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, index) = fixture(16_001, 0);
+    let corrupt = corrupt_probe_block(&data, &index);
+    let mut invalid = index.clone();
+    invalid[8..16].copy_from_slice(&0_u64.to_le_bytes());
+    for (case, targets, partitions, gzi) in [
+        ("serial", 1, 1, None),
+        ("no sidecar", 2, 2, None),
+        ("fresh", 2, 2, Some(index.clone())),
+        ("invalid offset", 2, 1, Some(invalid)),
+        ("stale probe", 4, 1, Some(bad_probe_index(&index))),
+        ("truncated", 2, 1, Some(index[..index.len() - 1].to_vec())),
+        ("invalid count", 2, 1, Some(u64::MAX.to_le_bytes().to_vec())),
+        ("corrupt data", 2, 1, Some(index.clone())),
+    ] {
+        let path = dir.path().join(format!("{case}.gb.bgz"));
+        std::fs::write(
+            &path,
+            if case == "corrupt data" {
+                &corrupt
+            } else {
+                &data
+            },
+        )
+        .unwrap();
+        if let Some(bytes) = gzi {
+            std::fs::write(path.with_extension("bgz.gzi"), bytes).unwrap();
+        }
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(targets));
+        let provider =
+            GenBankTableProvider::new(path.display().to_string(), None, "records", None, true)
+                .unwrap();
+        let plan = provider
+            .scan(&ctx.state(), Some(&vec![0]), &[], None)
+            .await
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
+        assert_eq!(
+            plan.output_partitioning().partition_count(),
+            partitions,
+            "{case}"
+        );
+        let result = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await;
+        if case == "corrupt data" {
+            assert!(result.unwrap_err().to_string().contains("BGZF"));
+            continue;
+        }
+        assert_record_names(&result.unwrap(), case);
+    }
+}
+
 #[tokio::test]
 async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
     // The first block grows by one short record's length, while its compressed size
@@ -46,18 +129,10 @@ async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
     {
         assert_eq!(&new[..8], &old[..8]);
     }
-    // The last entry still validates, but the probe starts inside an intermediate block.
-    let mut bad_probe_index = index.clone();
-    for entry in bad_probe_index[8..].chunks_exact_mut(16).take(14).skip(6) {
-        let physical = u64::from_le_bytes(entry[..8].try_into().unwrap());
-        entry[..8].copy_from_slice(&(physical + 1).to_le_bytes());
-    }
+    let bad_probe_index = bad_probe_index(&index);
     let mut stale_index = index.clone();
     stale_index[8..16].copy_from_slice(&0_u64.to_le_bytes());
-    let mut corrupt_data = data.clone();
-    let probe_block =
-        u64::from_le_bytes(index[8 + 6 * 16..16 + 6 * 16].try_into().unwrap()) as usize;
-    corrupt_data[probe_block] = 0;
+    let corrupt_data = corrupt_probe_block(&data, &index);
     let size = data.len();
     let reads = Arc::new(Mutex::new(Vec::<Range<usize>>::new()));
     let requests = reads.clone();
@@ -165,19 +240,7 @@ async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
             assert!(result.unwrap_err().to_string().contains("BGZF"));
             continue;
         }
-        let batches = result.unwrap();
-        let mut names: Vec<_> = batches
-            .iter()
-            .flat_map(|batch| batch.column(0).as_string::<i32>().iter().flatten())
-            .collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            ["R", "S"]
-                .into_iter()
-                .flat_map(|prefix| (0..16).map(move |i| format!("{prefix}{i:02}")))
-                .collect::<Vec<_>>()
-        );
+        assert_record_names(&result.unwrap(), file);
         if partitions == 1 {
             let execution = reads.lock().unwrap();
             assert_eq!(execution.len(), 1, "{execution:?}");

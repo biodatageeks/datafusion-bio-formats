@@ -303,6 +303,28 @@ async fn block_index(
     Ok((offsets, logical))
 }
 
+async fn local_gzi(path: &str, data_size: u64) -> io::Result<bgzf::gzi::Index> {
+    let file = tokio::fs::File::open(format!("{path}.gzi")).await?;
+    let index_size = file.metadata().await?.len();
+    let mut reader = BufReader::new(file);
+    // The decoder allocates from the entry count. Check it against both files first.
+    let header = reader
+        .fill_buf()
+        .await?
+        .first_chunk::<8>()
+        .ok_or(io::ErrorKind::UnexpectedEof)?;
+    let entries = u64::from_le_bytes(*header);
+    if entries > data_size / 26 || index_size != 8 + entries * 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid GZI size",
+        ));
+    }
+    bgzf::gzi::r#async::io::Reader::new(reader)
+        .read_index()
+        .await
+}
+
 /// Read a conventional remote index only if its size is consistent with a GZI for this object.
 async fn remote_gzi(
     path: &str,
@@ -364,12 +386,13 @@ pub(crate) async fn partitions(
         let src = Source::Local(path.to_owned());
         let physical = tokio::fs::metadata(path).await?.len();
         let (blocks, logical) = if compression == CompressionType::BGZF {
-            let index = match bgzf::gzi::r#async::fs::read(format!("{path}.gzi")).await {
-                Ok(index) => Some(index),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
-            block_index(&src, physical, index).await?
+            match local_gzi(path, physical).await {
+                Ok(index) => return Ok(split_indexed(src, physical, index, n, Slice::Whole).await),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    block_index(&src, physical, None).await?
+                }
+                Err(_) => return Ok(vec![Slice::Whole]),
+            }
         } else {
             (Vec::new(), physical)
         };
@@ -405,19 +428,40 @@ pub(crate) async fn partitions(
         .unwrap_or(detected);
     let src = Source::Remote(obj.clone());
     let sequential = Slice::Sequential(obj, compression.clone());
-    let (blocks, logical) = match compression {
-        CompressionType::NONE => (Vec::new(), physical),
+    match compression {
+        CompressionType::NONE => {
+            split(
+                Layout {
+                    src,
+                    physical,
+                    logical: physical,
+                    blocks: Vec::new(),
+                },
+                n,
+                sequential,
+            )
+            .await
+        }
         CompressionType::BGZF => {
             let Some(index) = remote_gzi(path, opts, physical).await else {
                 return Ok(vec![sequential]);
             };
-            let Ok(layout) = block_index(&src, physical, Some(index)).await else {
-                // A stale optional index must not prevent a sequential scan.
-                return Ok(vec![sequential]);
-            };
-            layout
+            Ok(split_indexed(src, physical, index, n, sequential).await)
         }
-        _ => return Ok(vec![sequential]),
+        _ => Ok(vec![sequential]),
+    }
+}
+
+async fn split_indexed(
+    src: Source,
+    physical: u64,
+    index: bgzf::gzi::Index,
+    n: usize,
+    whole: Slice,
+) -> Vec<Slice> {
+    // Either validating the index or probing a record boundary can reveal stale offsets.
+    let Ok((blocks, logical)) = block_index(&src, physical, Some(index)).await else {
+        return vec![whole];
     };
     split(
         Layout {
@@ -427,9 +471,10 @@ pub(crate) async fn partitions(
             blocks,
         },
         n,
-        sequential,
+        whole.clone(),
     )
     .await
+    .unwrap_or_else(|_| vec![whole])
 }
 
 async fn split(layout: Layout, n: usize, whole: Slice) -> io::Result<Vec<Slice>> {
@@ -442,16 +487,12 @@ async fn split(layout: Layout, n: usize, whole: Slice) -> io::Result<Vec<Slice>>
         if target >= logical {
             break;
         }
-        let end = match layout
+        let Some(end) = layout
             .align(target, stride.min(MAX_BOUNDARY_LOOKAHEAD))
-            .await
-        {
-            Ok(Some(end)) if end > start && end.block < layout.physical => end,
-            Ok(_) => continue,
-            Err(_) if matches!(whole, Slice::Sequential(_, CompressionType::BGZF)) => {
-                return Ok(vec![whole]);
-            }
-            Err(e) => return Err(e),
+            .await?
+            .filter(|end| *end > start && end.block < layout.physical)
+        else {
+            continue;
         };
         slices.push(layout.slice(start..end));
         start = end;
