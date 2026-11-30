@@ -10,7 +10,7 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-fn fixture() -> (Vec<u8>, Vec<u8>) {
+fn fixture(padding: usize, first_extra: usize) -> (Vec<u8>, Vec<u8>) {
     let mut writer = bgzf::io::Writer::new(Vec::new());
     let mut index = 15_u64.to_le_bytes().to_vec();
     let mut logical = 0_u64;
@@ -20,8 +20,8 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
             index.extend(logical.to_le_bytes());
         }
         let record = format!(
-            "LOCUS R{i:02} 1 bp\nCOMMENT     {}\n//\n",
-            "x".repeat(16 * 1024)
+            "LOCUS R{i:02} 1 bp\nCOMMENT     {}\n//\nLOCUS S{i:02} 1 bp\n//\n",
+            "x".repeat(padding + if i == 0 { first_extra } else { 0 })
         );
         writer.write_all(record.as_bytes()).unwrap();
         writer.flush().unwrap();
@@ -32,9 +32,32 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
 
 #[tokio::test]
 async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
-    let (data, index) = fixture();
+    // The first block grows by one short record's length, while its compressed size
+    // stays the same. Every entry in the old index still points to a real block.
+    let extra = "LOCUS S00 1 bp\n//\n".len();
+    let padding = 16_001;
+    let (previous, old_logical_index) = fixture(padding, 0);
+    let (data, index) = fixture(padding, extra);
+    assert_eq!(data.len(), previous.len());
+    assert_ne!(index, old_logical_index);
+    for (new, old) in index[8..]
+        .chunks_exact(16)
+        .zip(old_logical_index[8..].chunks_exact(16))
+    {
+        assert_eq!(&new[..8], &old[..8]);
+    }
+    // The last entry still validates, but the probe starts inside an intermediate block.
+    let mut bad_probe_index = index.clone();
+    for entry in bad_probe_index[8..].chunks_exact_mut(16).take(14).skip(6) {
+        let physical = u64::from_le_bytes(entry[..8].try_into().unwrap());
+        entry[..8].copy_from_slice(&(physical + 1).to_le_bytes());
+    }
     let mut stale_index = index.clone();
     stale_index[8..16].copy_from_slice(&0_u64.to_le_bytes());
+    let mut corrupt_data = data.clone();
+    let probe_block =
+        u64::from_le_bytes(index[8 + 6 * 16..16 + 6 * 16].try_into().unwrap()) as usize;
+    corrupt_data[probe_block] = 0;
     let size = data.len();
     let reads = Arc::new(Mutex::new(Vec::<Range<usize>>::new()));
     let requests = reads.clone();
@@ -59,8 +82,15 @@ async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
                 }
             }
             let body = match path {
-                "/indexed.gb.bgz" | "/unindexed.gb.bgz" | "/stale.gb.bgz" => &data,
-                "/indexed.gb.bgz.gzi" => &index,
+                "/indexed.gb.bgz"
+                | "/unindexed.gb.bgz"
+                | "/stale.gb.bgz"
+                | "/old-logical.gb.bgz"
+                | "/bad-probe.gb.bgz" => &data,
+                "/old-logical.gb.bgz.gzi" => &old_logical_index,
+                "/bad-probe.gb.bgz.gzi" => &bad_probe_index,
+                "/corrupt.gb.bgz" => &corrupt_data,
+                "/indexed.gb.bgz.gzi" | "/corrupt.gb.bgz.gzi" => &index,
                 "/stale.gb.bgz.gzi" => &stale_index,
                 _ => {
                     socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -96,8 +126,17 @@ async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
         }
     });
 
-    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
-    for (file, partitions) in [("indexed", 2), ("unindexed", 1), ("stale", 1)] {
+    for (file, targets, partitions) in [
+        ("indexed", 2, 2),
+        ("unindexed", 2, 1),
+        ("stale", 2, 1),
+        ("old-logical", 2, 2),
+        ("bad-probe", 2, 1),
+        ("bad-probe", 4, 1),
+        ("corrupt", 2, 1),
+    ] {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(targets));
         reads.lock().unwrap().clear();
         let url = format!("http://{address}/{file}.gb.bgz");
         let provider = GenBankTableProvider::new(url, None, "records", None, true).unwrap();
@@ -105,21 +144,28 @@ async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
             .scan(&ctx.state(), Some(&vec![0]), &[], None)
             .await
             .unwrap();
-        assert_eq!(plan.output_partitioning().partition_count(), partitions);
+        assert_eq!(
+            plan.output_partitioning().partition_count(),
+            partitions,
+            "{file}, {targets} targets"
+        );
         let planning = std::mem::take(&mut *reads.lock().unwrap());
-        if partitions == 1 {
+        if matches!(file, "unindexed" | "stale") {
             assert_eq!(planning.len(), 1, "{planning:?}");
             assert_eq!(planning[0], 0..18);
-        } else {
+        } else if targets == 2 {
             assert!(
                 planning.iter().map(Range::len).sum::<usize>() < size,
                 "{planning:?}"
             );
         }
 
-        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
-            .await
-            .unwrap();
+        let result = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await;
+        if file == "corrupt" {
+            assert!(result.unwrap_err().to_string().contains("BGZF"));
+            continue;
+        }
+        let batches = result.unwrap();
         let mut names: Vec<_> = batches
             .iter()
             .flat_map(|batch| batch.column(0).as_string::<i32>().iter().flatten())
@@ -127,7 +173,10 @@ async fn remote_bgzf_plans_with_a_gzi_or_streams_without_one() {
         names.sort_unstable();
         assert_eq!(
             names,
-            (0..16).map(|i| format!("R{i:02}")).collect::<Vec<_>>()
+            ["R", "S"]
+                .into_iter()
+                .flat_map(|prefix| (0..16).map(move |i| format!("{prefix}{i:02}")))
+                .collect::<Vec<_>>()
         );
         if partitions == 1 {
             let execution = reads.lock().unwrap();

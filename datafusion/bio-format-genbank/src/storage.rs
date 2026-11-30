@@ -1,21 +1,21 @@
 use datafusion_bio_format_core::companion::{CompanionRule, companion_candidates};
 use datafusion_bio_format_core::line_source::{
-    LineSource, is_local, local_path, open_lines, resolve_compression,
+    LineSource, is_local, local_path, open_lines, read_line, resolve_compression,
 };
 use datafusion_bio_format_core::object_storage::{
     CompressionType, ObjectStorageOptions, RemoteObject, StorageType, get_storage_type,
     gzip_multi_member_decoder,
 };
 use noodles_bgzf as bgzf;
-use std::{io, ops::Range, sync::Arc};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use std::{io, ops::Range};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio_util::io::StreamReader;
 
 const MAX_BOUNDARY_LOOKAHEAD: u64 = 64 * 1024;
 const MAX_BGZF_BLOCK_SIZE: u64 = 65_536;
 
 #[derive(Debug, Clone)]
-enum Source {
+pub(crate) enum Source {
     Local(String),
     Remote(RemoteObject),
 }
@@ -38,7 +38,7 @@ impl Source {
 
 /// Pairs of uncompressed and compressed offsets at BGZF block starts.
 #[derive(Debug)]
-pub(crate) struct Layout {
+struct Layout {
     src: Source,
     physical: u64,
     logical: u64,
@@ -46,6 +46,14 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    fn slice(&self, range: Range<Boundary>) -> Slice {
+        if self.blocks.is_empty() {
+            Slice::Plain(self.src.clone(), range.start.block..range.end.block)
+        } else {
+            Slice::Bgzf(self.src.clone(), range)
+        }
+    }
+
     fn compressed_range(&self, r: &Range<u64>) -> (u64, Range<u64>) {
         // Include the block containing r.start. A block starting at r.end
         // belongs to the next range.
@@ -58,77 +66,155 @@ impl Layout {
         let end = self.blocks.get(last).map_or(self.physical, |p| p.1);
         (logical, physical..end)
     }
-    async fn lines(&self, r: Range<u64>) -> io::Result<LineSource> {
-        if self.blocks.is_empty() {
-            return self.src.bytes(r).await;
-        }
-        let (logical, physical) = self.compressed_range(&r);
-        let raw = self.src.bytes(physical).await?;
-        let mut reader = bgzf::r#async::io::Reader::new(raw);
-        tokio::io::copy(
-            &mut (&mut reader).take(r.start - logical),
-            &mut tokio::io::sink(),
-        )
-        .await?;
-        Ok(Box::new(BufReader::new(reader.take(r.end - r.start))))
-    }
-    async fn align(&self, target: u64, lookahead: u64) -> io::Result<Option<u64>> {
-        // Look back four bytes for "//\r\n" plus one for the preceding newline.
-        // Discarding the first partial line then preserves a terminator ending
-        // at the target and keeps an indented "//" from looking like one.
-        let mut pos = target.saturating_sub(5);
+    async fn align(&self, target: u64, lookahead: u64) -> io::Result<Option<Boundary>> {
+        // Include the preceding newline and a possible "//\r\n" ending at target.
+        let start = target.saturating_sub(5);
         let end = target.saturating_add(lookahead).min(self.logical);
-        if matches!(self.src, Source::Remote(_))
-            && !self.blocks.is_empty()
-            && self.compressed_range(&(pos..end)).1 == (0..self.physical)
+        if self.blocks.is_empty() {
+            let reader = self.src.bytes(start..end).await?;
+            return Ok(find_terminator(reader, start, target, self.logical)
+                .await?
+                .map(Boundary::at));
+        }
+
+        // GZI logical offsets are hints for choosing a probe. Capture the decoder's
+        // actual block and byte position once it reaches a complete record boundary.
+        let (logical, physical) = self.compressed_range(&(start..end));
+        if matches!(self.src, Source::Remote(_)) && physical == (0..self.physical) {
+            return Ok(None);
+        }
+        let base = physical.start;
+        let mut reader = bgzf::r#async::io::Reader::new(self.src.bytes(physical).await?);
+        skip_bytes(&mut reader, start - logical).await?;
+        let window = (&mut reader).take(end - start);
+        if find_terminator(window, start, target, self.logical)
+            .await?
+            .is_none()
         {
             return Ok(None);
         }
-        let mut reader = self.lines(pos..end).await?;
-        let mut line = Vec::new();
-        if pos > 0 {
-            pos += reader.read_until(b'\n', &mut line).await? as u64;
+        let position = reader.virtual_position();
+        Ok(Some(Boundary {
+            block: base + position.compressed(),
+            offset: position.uncompressed(),
+            read_end: base + reader.position(),
+        }))
+    }
+}
+
+// For plain files, block is a byte offset. In BGZF files (block, offset) is a
+// virtual position and read_end includes the compressed block if it is partial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Boundary {
+    block: u64,
+    offset: u16,
+    read_end: u64,
+}
+
+impl Boundary {
+    fn at(block: u64) -> Self {
+        Self {
+            block,
+            offset: 0,
+            read_end: block,
         }
-        while pos < end {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line).await?;
-            if n == 0 {
-                break;
-            }
-            pos += n as u64;
-            // A window ending in the middle of a line cannot establish a boundary.
-            if pos >= target
-                && pos < self.logical
-                && line.ends_with(b"\n")
-                && line.trim_ascii_end() == b"//"
-            {
-                return Ok(Some(pos));
+    }
+}
+
+async fn find_terminator(
+    mut reader: impl AsyncBufRead + Unpin,
+    mut pos: u64,
+    target: u64,
+    logical: u64,
+) -> io::Result<Option<u64>> {
+    let mut line = Vec::new();
+    if pos > 0 {
+        pos += reader.read_until(b'\n', &mut line).await? as u64;
+    }
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        pos += n as u64;
+        if pos >= target && pos < logical && line.ends_with(b"\n") && line.trim_ascii_end() == b"//"
+        {
+            return Ok(Some(pos));
+        }
+    }
+}
+
+async fn skip_bytes(reader: &mut (impl AsyncRead + Unpin), count: u64) -> io::Result<()> {
+    if tokio::io::copy(&mut reader.take(count), &mut tokio::io::sink()).await? != count {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "BGZF offset exceeds input",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) enum SliceReader {
+    Lines(LineSource),
+    Bgzf {
+        reader: Box<bgzf::r#async::io::Reader<LineSource>>,
+        end: bgzf::VirtualPosition,
+    },
+}
+
+impl SliceReader {
+    pub(crate) async fn read_line(&mut self, buf: &mut Vec<u8>) -> io::Result<bool> {
+        match self {
+            Self::Lines(src) => read_line(src, buf).await,
+            Self::Bgzf { reader, end } => {
+                if reader.virtual_position() >= *end {
+                    buf.clear();
+                    return Ok(false);
+                }
+                read_line(reader, buf).await
             }
         }
-        Ok(None)
     }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum Slice {
     Whole,
-    Range(Arc<Layout>, Range<u64>),
+    Plain(Source, Range<u64>),
+    Bgzf(Source, Range<Boundary>),
     Sequential(RemoteObject, CompressionType),
 }
 
 impl Slice {
     pub(crate) fn starts_at_file_beginning(&self) -> bool {
-        !matches!(self, Self::Range(_, range) if range.start != 0)
+        match self {
+            Self::Plain(_, range) => range.start == 0,
+            Self::Bgzf(_, range) => range.start == Boundary::at(0),
+            Self::Whole | Self::Sequential(..) => true,
+        }
     }
 
     pub(crate) async fn open(
         &self,
         path: &str,
         opts: &ObjectStorageOptions,
-    ) -> io::Result<LineSource> {
-        match self {
-            Self::Range(layout, r) => layout.lines(r.clone()).await,
-            Self::Whole => open_lines(path, opts, None).await,
+    ) -> io::Result<SliceReader> {
+        let lines: LineSource = match self {
+            Self::Plain(src, r) => src.bytes(r.clone()).await?,
+            Self::Bgzf(src, r) => {
+                let raw = src.bytes(r.start.block..r.end.read_end).await?;
+                let mut reader = bgzf::r#async::io::Reader::new(raw);
+                skip_bytes(&mut reader, u64::from(r.start.offset)).await?;
+                let end =
+                    bgzf::VirtualPosition::try_from((r.end.block - r.start.block, r.end.offset))
+                        .map_err(io::Error::other)?;
+                return Ok(SliceReader::Bgzf {
+                    reader: Box::new(reader),
+                    end,
+                });
+            }
+            Self::Whole => open_lines(path, opts, None).await?,
             Self::Sequential(obj, compression) => {
                 let raw = BufReader::new(StreamReader::new(
                     obj.stream_single_request()
@@ -136,20 +222,21 @@ impl Slice {
                         .map_err(io::Error::other)?,
                 ));
                 match compression {
-                    CompressionType::NONE => Ok(Box::new(raw)),
-                    CompressionType::BGZF => Ok(Box::new(BufReader::new(
-                        bgzf::r#async::io::Reader::new(raw),
-                    ))),
+                    CompressionType::NONE => Box::new(raw),
+                    CompressionType::BGZF => Box::new(bgzf::r#async::io::Reader::new(raw)),
                     CompressionType::GZIP => {
-                        Ok(Box::new(BufReader::new(gzip_multi_member_decoder(raw))))
+                        Box::new(BufReader::new(gzip_multi_member_decoder(raw)))
                     }
-                    other => Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!("unsupported compression {other:?}"),
-                    )),
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("unsupported compression {other:?}"),
+                        ));
+                    }
                 }
             }
-        }
+        };
+        Ok(SliceReader::Lines(lines))
     }
 }
 
@@ -347,31 +434,32 @@ pub(crate) async fn partitions(
 
 async fn split(layout: Layout, n: usize, whole: Slice) -> io::Result<Vec<Slice>> {
     let logical = layout.logical;
-    let layout = Arc::new(layout);
     let stride = logical.div_ceil(n as u64);
     let mut slices = Vec::new();
-    let mut start = 0;
+    let mut start = Boundary::at(0);
     for i in 1..n {
         let target = stride.saturating_mul(i as u64);
         if target >= logical {
             break;
         }
-        if target <= start {
-            continue;
-        }
-        let Some(end) = layout
+        let end = match layout
             .align(target, stride.min(MAX_BOUNDARY_LOOKAHEAD))
-            .await?
-        else {
-            continue;
+            .await
+        {
+            Ok(Some(end)) if end > start && end.block < layout.physical => end,
+            Ok(_) => continue,
+            Err(_) if matches!(whole, Slice::Sequential(_, CompressionType::BGZF)) => {
+                return Ok(vec![whole]);
+            }
+            Err(e) => return Err(e),
         };
-        slices.push(Slice::Range(layout.clone(), start..end));
+        slices.push(layout.slice(start..end));
         start = end;
     }
     if slices.is_empty() {
         return Ok(vec![whole]);
     }
-    slices.push(Slice::Range(layout, start..logical));
+    slices.push(layout.slice(start..Boundary::at(layout.physical)));
     Ok(slices)
 }
 
@@ -407,15 +495,13 @@ mod tests {
         let slices = partitions(path, &opts, 4).await.unwrap();
         assert_eq!(slices.len(), 2);
         for (slice, expected) in slices.iter().zip([first, second]) {
-            let mut actual = String::new();
-            slice
-                .open(path, &opts)
-                .await
-                .unwrap()
-                .read_to_string(&mut actual)
-                .await
-                .unwrap();
-            assert_eq!(actual, expected);
+            let mut reader = slice.open(path, &opts).await.unwrap();
+            let mut line = Vec::new();
+            for expected_line in expected.lines() {
+                assert!(reader.read_line(&mut line).await.unwrap());
+                assert_eq!(line, expected_line.as_bytes());
+            }
+            assert!(!reader.read_line(&mut line).await.unwrap());
         }
     }
 
@@ -441,29 +527,27 @@ mod tests {
             blocks: offsets,
         };
 
-        let data = blocks.concat();
-        for range in [0..7, 7..17, 17..20, 6..8] {
-            let mut bytes = Vec::new();
-            layout
-                .lines(range.clone())
-                .await
-                .unwrap()
-                .read_to_end(&mut bytes)
-                .await
-                .unwrap();
-            assert_eq!(bytes, data[range.start as usize..range.end as usize]);
+        let first = Boundary::at(layout.blocks[1].1);
+        let second = Boundary::at(layout.blocks[2].1);
+        for (logical, physical_range) in [
+            (0..7, 0..first.block),
+            (7..17, first.block..second.block),
+            (17..20, second.block..physical),
+            (6..8, 0..second.block),
+        ] {
+            assert_eq!(layout.compressed_range(&logical).1, physical_range);
         }
         assert_eq!(
             layout.align(7, MAX_BOUNDARY_LOOKAHEAD).await.unwrap(),
-            Some(7)
+            Some(first)
         );
         // Offset 13 follows an indented "//". The next real terminator ends at 17.
-        assert_eq!(layout.align(13, 4).await.unwrap(), Some(17));
+        assert_eq!(layout.align(13, 4).await.unwrap(), Some(second));
         // The window ends just after the slashes, before the CRLF.
         assert_eq!(layout.align(13, 2).await.unwrap(), None);
         assert_eq!(
             layout.align(17, MAX_BOUNDARY_LOOKAHEAD).await.unwrap(),
-            Some(17)
+            Some(second)
         );
     }
 }

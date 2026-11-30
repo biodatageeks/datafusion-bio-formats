@@ -129,7 +129,10 @@ pub async fn open_lines(
 
 /// Reads one line into `buf` (cleared first), stripping the trailing `\n` and
 /// `\r`. Returns `false` at end of input.
-pub async fn read_line(src: &mut LineSource, buf: &mut Vec<u8>) -> io::Result<bool> {
+pub async fn read_line(
+    src: &mut (impl AsyncBufRead + Unpin + ?Sized),
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
     buf.clear();
     let n = src.read_until(b'\n', buf).await?;
     if n == 0 {

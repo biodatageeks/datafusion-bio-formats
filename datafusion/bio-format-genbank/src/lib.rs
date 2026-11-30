@@ -18,7 +18,7 @@ use datafusion::physical_plan::{
     streaming::{PartitionStream, StreamingTableExec},
 };
 use datafusion_bio_format_core::{
-    companion::sanitize_location, line_source::read_line, object_storage::ObjectStorageOptions,
+    companion::sanitize_location, object_storage::ObjectStorageOptions,
 };
 use reader::Parser;
 use std::sync::Arc;
@@ -222,7 +222,7 @@ impl PartitionStream for Partition {
             let mut line = 0u64;
             let mut emitted = 0usize;
 
-            while read_line(&mut src, &mut buf).await
+            while src.read_line(&mut buf).await
                 .map_err(|e| storage_error(path, format_args!("reading near line {line}"), e))? {
                 line += 1;
                 let text = std::str::from_utf8(&buf)
