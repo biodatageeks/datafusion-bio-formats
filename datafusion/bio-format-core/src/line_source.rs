@@ -1,10 +1,9 @@
 //! Unified line-oriented input for local and remote files with `gz` / `bgz` support.
 //!
-//! Every reader in this crate consumes a [`LineSource`]: a boxed async buffered
-//! reader. Storage backend and compression are resolved once here, so the
-//! parsers never need to know where the bytes came from.
+//! [`open_lines`](crate::line_source::open_lines) selects the storage backend
+//! and decoder and returns a buffered [`LineSource`](crate::line_source::LineSource).
 
-use datafusion_bio_format_core::object_storage::{
+use crate::object_storage::{
     CompressionType, ObjectStorageOptions, StorageType, get_compression_type, get_remote_stream,
     get_remote_stream_bgzf_async, get_remote_stream_gz_async, get_storage_type,
     gzip_multi_member_decoder,
@@ -130,7 +129,10 @@ pub async fn open_lines(
 
 /// Reads one line into `buf` (cleared first), stripping the trailing `\n` and
 /// `\r`. Returns `false` at end of input.
-pub async fn read_line(src: &mut LineSource, buf: &mut Vec<u8>) -> io::Result<bool> {
+pub async fn read_line(
+    src: &mut (impl AsyncBufRead + Unpin + ?Sized),
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
     buf.clear();
     let n = src.read_until(b'\n', buf).await?;
     if n == 0 {
