@@ -68,6 +68,27 @@ pub enum CompressionType {
 }
 
 impl CompressionType {
+    /// Detects plain, gzip or BGZF data from its first 18 bytes (or a shorter file).
+    pub fn from_header(header: &[u8]) -> Self {
+        if header.len() < 4 || !header.starts_with(&[0x1f, 0x8b]) {
+            return Self::NONE;
+        }
+        if header[3] & 0x04 != 0 && header.len() >= 12 {
+            let xlen = usize::from(u16::from_le_bytes([header[10], header[11]]));
+            if let Some(mut extra) = header.get(12..12 + xlen) {
+                while let [id1, id2, lo, hi, rest @ ..] = extra {
+                    let len = usize::from(u16::from_le_bytes([*lo, *hi]));
+                    let Some(next) = rest.get(len..) else { break };
+                    if (*id1, *id2, len) == (b'B', b'C', 2) {
+                        return Self::BGZF;
+                    }
+                    extra = next;
+                }
+            }
+        }
+        Self::GZIP
+    }
+
     /// Creates a CompressionType from a string representation
     ///
     /// # Arguments
@@ -289,37 +310,7 @@ pub async fn get_compression_type(
         }
     };
 
-    if buffer.len() < 4 {
-        return Ok(CompressionType::NONE);
-    }
-
-    // GZIP magic number: 0x1f 0x8b
-    if buffer.len() >= 2 && buffer[0] == 0x1f && buffer[1] == 0x8b {
-        // FLG byte is at index 3
-        if buffer.len() >= 10 && (buffer[3] & 0x04) != 0 {
-            if buffer.len() < 12 {
-                return Ok(CompressionType::GZIP); // Not enough data for BGZF check
-            }
-            // XLEN is at index 10, little-endian
-            let xlen = u16::from_le_bytes([buffer[10], buffer[11]]);
-            if buffer.len() >= 12 + xlen as usize {
-                // BGZF subfield identifier is 'B' 'C'
-                let mut i = 12;
-                while i < 12 + xlen as usize {
-                    let si1 = buffer[i];
-                    let si2 = buffer[i + 1];
-                    let slen = u16::from_le_bytes([buffer[i + 2], buffer[i + 3]]);
-                    if si1 == b'B' && si2 == b'C' && slen == 2 {
-                        return Ok(CompressionType::BGZF);
-                    }
-                    i += (slen + 4) as usize;
-                }
-            }
-        }
-        return Ok(CompressionType::GZIP);
-    }
-
-    Ok(CompressionType::NONE)
+    Ok(CompressionType::from_header(&buffer))
 }
 
 /// Creates a BGZF-decompressing async reader for a remote file

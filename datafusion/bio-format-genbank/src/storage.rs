@@ -1,3 +1,4 @@
+use datafusion_bio_format_core::companion::{CompanionRule, companion_candidates};
 use datafusion_bio_format_core::line_source::{
     LineSource, is_local, local_path, open_lines, resolve_compression,
 };
@@ -11,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio_util::io::StreamReader;
 
 const MAX_BOUNDARY_LOOKAHEAD: u64 = 64 * 1024;
+const MAX_BGZF_BLOCK_SIZE: u64 = 65_536;
 
 #[derive(Debug, Clone)]
 enum Source {
@@ -44,10 +46,7 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    async fn lines(&self, r: Range<u64>) -> io::Result<LineSource> {
-        if self.blocks.is_empty() {
-            return self.src.bytes(r).await;
-        }
+    fn compressed_range(&self, r: &Range<u64>) -> (u64, Range<u64>) {
         // Include the block containing r.start. A block starting at r.end
         // belongs to the next range.
         let first = self
@@ -57,7 +56,14 @@ impl Layout {
         let last = self.blocks.partition_point(|&(u, _)| u < r.end);
         let (logical, physical) = self.blocks[first];
         let end = self.blocks.get(last).map_or(self.physical, |p| p.1);
-        let raw = self.src.bytes(physical..end).await?;
+        (logical, physical..end)
+    }
+    async fn lines(&self, r: Range<u64>) -> io::Result<LineSource> {
+        if self.blocks.is_empty() {
+            return self.src.bytes(r).await;
+        }
+        let (logical, physical) = self.compressed_range(&r);
+        let raw = self.src.bytes(physical).await?;
         let mut reader = bgzf::r#async::io::Reader::new(raw);
         tokio::io::copy(
             &mut (&mut reader).take(r.start - logical),
@@ -72,6 +78,12 @@ impl Layout {
         // at the target and keeps an indented "//" from looking like one.
         let mut pos = target.saturating_sub(5);
         let end = target.saturating_add(lookahead).min(self.logical);
+        if matches!(self.src, Source::Remote(_))
+            && !self.blocks.is_empty()
+            && self.compressed_range(&(pos..end)).1 == (0..self.physical)
+        {
+            return Ok(None);
+        }
         let mut reader = self.lines(pos..end).await?;
         let mut line = Vec::new();
         if pos > 0 {
@@ -143,29 +155,27 @@ impl Slice {
 
 /// Derive the same block offsets as a GZI from BSIZE and ISIZE, without
 /// inflating the blocks. Retain only offsets and one compressed block.
-async fn block_index(source: &Source, size: u64) -> io::Result<(Vec<(u64, u64)>, u64)> {
+async fn block_index(
+    source: &Source,
+    size: u64,
+    index: Option<bgzf::gzi::Index>,
+) -> io::Result<(Vec<(u64, u64)>, u64)> {
     let mut offsets = Vec::new();
     let (mut physical, mut logical) = (0u64, 0u64);
-    if let Source::Local(path) = source {
-        match bgzf::gzi::r#async::fs::read(format!("{path}.gzi")).await {
-            Ok(index) => {
-                for &(next_physical, next_logical) in index.as_ref() {
-                    if next_physical <= physical
-                        || next_physical >= size
-                        || next_logical <= logical
-                        || next_logical - logical > 65_536
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid GZI offset",
-                        ));
-                    }
-                    offsets.push((logical, physical));
-                    (physical, logical) = (next_physical, next_logical);
-                }
+    if let Some(index) = index {
+        for &(next_physical, next_logical) in index.as_ref() {
+            if next_physical <= physical
+                || next_physical >= size
+                || next_logical <= logical
+                || next_logical - logical > MAX_BGZF_BLOCK_SIZE
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid GZI offset",
+                ));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            offsets.push((logical, physical));
+            (physical, logical) = (next_physical, next_logical);
         }
     }
     let mut src = source.bytes(physical..size).await?;
@@ -191,7 +201,7 @@ async fn block_index(source: &Source, size: u64) -> io::Result<(Vec<(u64, u64)>,
         block.resize(n - 18, 0);
         src.read_exact(&mut block).await?;
         let length = u32::from_le_bytes(block[block.len() - 4..].try_into().unwrap());
-        if length > 65536 {
+        if u64::from(length) > MAX_BGZF_BLOCK_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid BGZF uncompressed size",
@@ -206,69 +216,148 @@ async fn block_index(source: &Source, size: u64) -> io::Result<(Vec<(u64, u64)>,
     Ok((offsets, logical))
 }
 
+/// Read a conventional remote index only if its size is consistent with a GZI for this object.
+async fn remote_gzi(
+    path: &str,
+    opts: &ObjectStorageOptions,
+    size: u64,
+) -> Option<bgzf::gzi::Index> {
+    let path = companion_candidates(path, &[CompanionRule::AppendSuffix(".gzi".into())])
+        .ok()?
+        .pop()?;
+    let object = RemoteObject::open(path, opts.clone()).await.ok()?;
+    // Probe the count first. Some HTTP servers serve the data object even at the
+    // companion URL. Each GZI entry represents a BGZF block of at least 26 bytes.
+    let stream = object.stream_range(0..8).await.ok()?;
+    let entries = StreamReader::new(stream).read_u64_le().await.ok()?;
+    if entries == 0 || entries > size / 26 {
+        return None;
+    }
+    let index_size = 8 + 16 * entries;
+    let bytes = object.read_range(0..index_size).await.ok()?;
+    let index = bgzf::gzi::io::Reader::new(bytes.as_ref())
+        .read_index()
+        .ok()?;
+    // A complete GZI leaves at most the last data block and the 28-byte EOF marker.
+    let &(last, _) = index.as_ref().last()?;
+    (last > 0 && last < size && size - last <= MAX_BGZF_BLOCK_SIZE + 28).then_some(index)
+}
+
+async fn remote_prefix(obj: &RemoteObject) -> Option<(u64, CompressionType)> {
+    let size = obj.size().await.ok()?;
+    if size < 2 {
+        return None;
+    }
+    let end = size.min(18);
+    let stream = obj.stream_range(0..end).await.ok()?;
+    // Stop even if an HTTP server ignores the Range header and sends the whole object.
+    let mut header = Vec::new();
+    StreamReader::new(stream)
+        .take(end + 1)
+        .read_to_end(&mut header)
+        .await
+        .ok()?;
+    (header.len() as u64 == end).then(|| (size, CompressionType::from_header(&header)))
+}
+
 pub(crate) async fn partitions(
     path: &str,
     opts: &ObjectStorageOptions,
     n: usize,
 ) -> io::Result<Vec<Slice>> {
-    let serial = || vec![Slice::Whole];
-    let http = matches!(get_storage_type(path.into()), StorageType::HTTP);
-    if n <= 1 && !http {
-        return Ok(serial());
+    if n <= 1 && !matches!(get_storage_type(path.into()), StorageType::HTTP) {
+        return Ok(vec![Slice::Whole]);
     }
-    let compression = resolve_compression(path, opts).await?;
-    if http && (n <= 1 || compression == CompressionType::GZIP) {
-        let obj = RemoteObject::open(path.into(), opts.clone())
-            .await
-            .map_err(io::Error::other)?;
-        return Ok(vec![Slice::Sequential(obj, compression)]);
-    }
-    if !matches!(compression, CompressionType::NONE | CompressionType::BGZF) {
-        return Ok(serial());
-    }
-    let (src, physical) = if is_local(path) {
-        let path = local_path(path);
-        (
-            Source::Local(path.to_owned()),
-            tokio::fs::metadata(path).await?.len(),
-        )
-    } else {
-        let obj = RemoteObject::open(path.to_owned(), opts.clone())
-            .await
-            .map_err(io::Error::other)?;
-        let Ok(size) = obj.size().await else {
-            return Ok(vec![Slice::Sequential(obj, compression)]);
-        };
-        // GET-only servers can support streaming while rejecting range requests.
-        if size < 2 || !matches!(obj.read_range(1..2).await, Ok(buf) if buf.len() == 1) {
-            return Ok(vec![Slice::Sequential(obj, compression)]);
+    if is_local(path) {
+        let compression = resolve_compression(path, opts).await?;
+        if compression == CompressionType::GZIP {
+            return Ok(vec![Slice::Whole]);
         }
-        (Source::Remote(obj), size)
-    };
-    let (blocks, logical) = if compression == CompressionType::BGZF {
-        block_index(&src, physical).await?
-    } else {
-        (Vec::new(), physical)
-    };
-    if logical == 0 {
-        return Ok(serial());
+        let path = local_path(path);
+        let src = Source::Local(path.to_owned());
+        let physical = tokio::fs::metadata(path).await?.len();
+        let (blocks, logical) = if compression == CompressionType::BGZF {
+            let index = match bgzf::gzi::r#async::fs::read(format!("{path}.gzi")).await {
+                Ok(index) => Some(index),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            block_index(&src, physical, index).await?
+        } else {
+            (Vec::new(), physical)
+        };
+        return split(
+            Layout {
+                src,
+                physical,
+                logical,
+                blocks,
+            },
+            n,
+            Slice::Whole,
+        )
+        .await;
     }
-    let layout = Arc::new(Layout {
-        src,
-        physical,
-        logical,
-        blocks,
-    });
+
+    let obj = RemoteObject::open(path.to_owned(), opts.clone())
+        .await
+        .map_err(io::Error::other)?;
+    let probe = if n > 1 && opts.compression_type != Some(CompressionType::GZIP) {
+        remote_prefix(&obj).await
+    } else {
+        None
+    };
+    let Some((physical, detected)) = probe else {
+        let compression = resolve_compression(path, opts).await?;
+        return Ok(vec![Slice::Sequential(obj, compression)]);
+    };
+    let compression = opts
+        .compression_type
+        .clone()
+        .filter(|c| *c != CompressionType::AUTO)
+        .unwrap_or(detected);
+    let src = Source::Remote(obj.clone());
+    let sequential = Slice::Sequential(obj, compression.clone());
+    let (blocks, logical) = match compression {
+        CompressionType::NONE => (Vec::new(), physical),
+        CompressionType::BGZF => {
+            let Some(index) = remote_gzi(path, opts, physical).await else {
+                return Ok(vec![sequential]);
+            };
+            let Ok(layout) = block_index(&src, physical, Some(index)).await else {
+                // A stale optional index must not prevent a sequential scan.
+                return Ok(vec![sequential]);
+            };
+            layout
+        }
+        _ => return Ok(vec![sequential]),
+    };
+    split(
+        Layout {
+            src,
+            physical,
+            logical,
+            blocks,
+        },
+        n,
+        sequential,
+    )
+    .await
+}
+
+async fn split(layout: Layout, n: usize, whole: Slice) -> io::Result<Vec<Slice>> {
+    let logical = layout.logical;
+    let layout = Arc::new(layout);
     let stride = logical.div_ceil(n as u64);
     let mut slices = Vec::new();
     let mut start = 0;
     for i in 1..n {
         let target = stride.saturating_mul(i as u64);
-        if target <= start {
-            continue;
-        }
         if target >= logical {
             break;
+        }
+        if target <= start {
+            continue;
         }
         let Some(end) = layout
             .align(target, stride.min(MAX_BOUNDARY_LOOKAHEAD))
@@ -280,7 +369,7 @@ pub(crate) async fn partitions(
         start = end;
     }
     if slices.is_empty() {
-        return Ok(serial());
+        return Ok(vec![whole]);
     }
     slices.push(Slice::Range(layout, start..logical));
     Ok(slices)
@@ -343,7 +432,7 @@ mod tests {
         writer.finish().unwrap();
         let physical = std::fs::metadata(&path).unwrap().len();
         let src = Source::Local(path.display().to_string());
-        let (offsets, logical) = block_index(&src, physical).await.unwrap();
+        let (offsets, logical) = block_index(&src, physical, None).await.unwrap();
         assert_eq!(offsets.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 7, 17]);
         let layout = Layout {
             src,
