@@ -11,8 +11,10 @@ use noodles_gff as gff;
 use noodles_gff::feature::RecordBuf;
 use noodles_gff::feature::record_buf::Attributes;
 
-/// Decode an attribute after separating it from the GFF3 field delimiters.
-pub(crate) fn decode_attribute_value(value: &str) -> String {
+/// Decode a GFF3 attribute value after splitting it from the field delimiters.
+///
+/// Strips surrounding double quotes, then decodes every percent escape once.
+pub fn decode_attribute_value(value: &str) -> String {
     let value = value
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))

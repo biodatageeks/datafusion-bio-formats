@@ -1,5 +1,7 @@
 use datafusion_bio_format_core::object_storage::ObjectStorageOptions;
-use datafusion_bio_format_gff::storage::{GffLocalReader, GffParserType, GffRecordTrait};
+use datafusion_bio_format_gff::storage::{
+    GffLocalReader, GffParserType, GffRecordTrait, decode_attribute_value,
+};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -19,17 +21,7 @@ fn parse_gff_attributes_custom(attributes_str: &str) -> HashMap<String, String> 
         if let Some(eq_pos) = pair.find('=') {
             let key = pair[..eq_pos].trim().to_string();
             let value = pair[eq_pos + 1..].trim();
-            let decoded_value = if value.starts_with('"') && value.ends_with('"') {
-                value[1..value.len() - 1].to_string()
-            } else {
-                value
-                    .replace("%3B", ";")
-                    .replace("%3D", "=")
-                    .replace("%26", "&")
-                    .replace("%2C", ",")
-                    .replace("%09", "\t")
-            };
-            attributes.insert(key, decoded_value);
+            attributes.insert(key, decode_attribute_value(value));
         }
     }
     attributes
@@ -51,21 +43,7 @@ fn parse_gff_attributes_optimized(attributes_str: &str) -> HashMap<String, Strin
             let key = &pair[..eq_pos];
             let value = &pair[eq_pos + 1..];
 
-            // Only do expensive operations if needed
-            let decoded_value = if value.starts_with('"') && value.ends_with('"') {
-                value[1..value.len() - 1].to_string()
-            } else if value.contains('%') {
-                value
-                    .replace("%3B", ";")
-                    .replace("%3D", "=")
-                    .replace("%26", "&")
-                    .replace("%2C", ",")
-                    .replace("%09", "\t")
-            } else {
-                value.to_string()
-            };
-
-            attributes.insert(key.to_string(), decoded_value);
+            attributes.insert(key.to_string(), decode_attribute_value(value));
         }
     });
 
