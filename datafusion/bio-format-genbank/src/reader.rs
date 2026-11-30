@@ -26,10 +26,11 @@ pub(crate) struct Feature {
     // for a skipped qualifier. Some(Some(i)) appends them to qualifier i.
     unquoted: Option<Option<usize>>,
 }
-#[derive(Default, PartialEq)]
+#[derive(PartialEq)]
 enum Section {
-    #[default]
-    Outside,
+    FileStart,
+    ReleaseHeader,
+    BetweenRecords,
     Header,
     Features,
     Origin,
@@ -60,14 +61,24 @@ pub(crate) struct Parser {
 }
 
 impl Parser {
-    pub fn new(schema: &Schema, features: bool, zero: bool, filters: Vec<Filter>) -> Self {
+    pub fn new(
+        schema: &Schema,
+        features: bool,
+        zero: bool,
+        filters: Vec<Filter>,
+        file_start: bool,
+    ) -> Self {
         let columns: HashSet<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
         let derived = ["parts", "start", "end", "strand"]
             .iter()
             .any(|&n| columns.contains(n));
         let needs_location = derived || columns.contains("location");
         Self {
-            section: Section::Outside,
+            section: if file_start {
+                Section::FileStart
+            } else {
+                Section::BetweenRecords
+            },
             record: Record::default(),
             feature: None,
             pending: None,
@@ -84,11 +95,18 @@ impl Parser {
     pub fn name(&self) -> &str {
         &self.record.name
     }
-    pub fn complete(&self) -> bool {
-        self.section == Section::Outside
+    pub fn finish(&self) -> Result<()> {
+        match self.section {
+            Section::FileStart | Section::BetweenRecords => Ok(()),
+            Section::ReleaseHeader => Err(err("expected LOCUS after GenBank release header")),
+            _ => Err(err("missing // terminator")),
+        }
     }
     fn start(&mut self, s: &str) -> Result<()> {
-        if !self.complete() {
+        if !matches!(
+            self.section,
+            Section::FileStart | Section::ReleaseHeader | Section::BetweenRecords
+        ) {
             return Err(err("missing // before LOCUS"));
         }
         let mut fields = s.split_ascii_whitespace().skip(1);
@@ -131,7 +149,10 @@ impl Parser {
                 && token.as_bytes()[6] == b'-'
             {
                 "date"
-            } else if token.contains("DNA") || token.contains("RNA") {
+            } else if token.contains("DNA")
+                || token.contains("RNA")
+                || matches!(token, "NA" | "ss-NA" | "ds-NA" | "ms-NA")
+            {
                 // The aa unit identifies a protein even if the header also
                 // includes a contradictory nucleotide molecule type.
                 if protein {
@@ -158,12 +179,20 @@ impl Parser {
         let key = s.get(..12).unwrap_or(s).trim();
         let value = s.get(12..).unwrap_or("").trim();
         if key.is_empty() {
+            if self.continuation == Some("organism") {
+                if value == "." {
+                    return;
+                }
+                if starts_lineage(value) {
+                    self.continuation = Some("taxonomy");
+                }
+            }
             match self.continuation {
                 Some("taxonomy") if self.columns.contains("taxonomy") => {
                     append_words(&mut self.record.taxonomy, value)
                 }
-                Some("definition") => {
-                    append_words(self.record.header.entry("definition").or_default(), value)
+                Some(key @ ("definition" | "organism")) if self.columns.contains(key) => {
+                    append_words(self.record.header.entry(key).or_default(), value)
                 }
                 _ => {}
             }
@@ -180,7 +209,11 @@ impl Parser {
             }
         };
         self.continuation = match key {
-            "organism" => Some("taxonomy"),
+            "organism"
+                if self.columns.contains("organism") || self.columns.contains("taxonomy") =>
+            {
+                Some(key)
+            }
             "definition" if self.columns.contains(key) => Some(key),
             _ => None,
         };
@@ -371,15 +404,33 @@ impl Parser {
         if s.split_ascii_whitespace().next() == Some("LOCUS") && s.starts_with("LOCUS") {
             return self.start(s);
         }
-        if self.complete() {
-            return Err(err("expected LOCUS"));
+        match self.section {
+            Section::FileStart
+                if s.split_once(char::is_whitespace)
+                    .is_some_and(|(file, title)| {
+                        file.ends_with(".SEQ") && title.trim() == "Genetic Sequence Data Bank"
+                    }) =>
+            {
+                self.section = Section::ReleaseHeader;
+                return Ok(());
+            }
+            // The date, release, division and counts follow the .SEQ title.
+            Section::ReleaseHeader
+                if s.starts_with(char::is_whitespace) || s.as_bytes()[0].is_ascii_digit() =>
+            {
+                return Ok(());
+            }
+            Section::FileStart | Section::ReleaseHeader | Section::BetweenRecords => {
+                return Err(err("expected LOCUS"));
+            }
+            _ => {}
         }
         if s.trim_end() == "//" {
             self.finish_feature(batch)?;
             if !self.features && self.record_matches {
                 batch.push(&self.record, None, &Location::default())?;
             }
-            self.section = Section::Outside;
+            self.section = Section::BetweenRecords;
             return Ok(());
         }
         let keyword = s.split_once(char::is_whitespace).map_or(s, |(k, _)| k);
@@ -423,6 +474,22 @@ impl Parser {
         Ok(())
     }
 }
+// Lineages use semicolon delimiters, except when only the top-level group is present.
+fn starts_lineage(value: &str) -> bool {
+    value.contains(';')
+        || matches!(
+            value,
+            "Bacteria."
+                | "Archaea."
+                | "Eukaryota."
+                | "Unclassified."
+                | "Viruses."
+                | "cellular organisms."
+                | "other sequences."
+                | "unclassified sequences."
+        )
+}
+
 fn append_words(out: &mut String, s: &str) {
     if !out.is_empty() && !s.is_empty() {
         out.push(' ');
@@ -442,7 +509,7 @@ mod tests {
     fn amino_acid_unit_takes_precedence_over_nucleotide_tokens() {
         let all = schema(false, None, true).unwrap();
         for fields in ["DNA linear PRI", "linear PRI RNA"] {
-            let mut parser = Parser::new(&all, false, true, vec![]);
+            let mut parser = Parser::new(&all, false, true, vec![], true);
             parser.start(&format!("LOCUS P 4 aa {fields}")).unwrap();
             assert_eq!(parser.record.header["molecule_type"], "protein");
             assert_eq!(parser.record.header["division"], "PRI");
@@ -452,7 +519,7 @@ mod tests {
     #[test]
     fn reject_unknown_or_missing_locus_unit() {
         let all = schema(false, None, true).unwrap();
-        let mut parser = Parser::new(&all, false, true, vec![]);
+        let mut parser = Parser::new(&all, false, true, vec![], true);
         for locus in ["LOCUS A 12", "LOCUS A 12 kb"] {
             assert!(
                 parser
@@ -461,6 +528,84 @@ mod tests {
                     .to_string()
                     .contains("bp or aa")
             );
+        }
+    }
+
+    #[test]
+    fn release_header_is_only_valid_before_the_first_record_in_the_file() {
+        let schema = schema(false, None, true).unwrap();
+        let mut batch = Batch::new(schema.clone());
+        let title = "GBPLN1.SEQ          Genetic Sequence Data Bank";
+        let mut parser = Parser::new(&schema, false, true, vec![], true);
+        assert!(parser.line("unexpected input", &mut batch).is_err());
+        parser.line(title, &mut batch).unwrap();
+        assert!(
+            parser
+                .finish()
+                .unwrap_err()
+                .to_string()
+                .contains("expected LOCUS")
+        );
+        parser.line("LOCUS A 4 bp", &mut batch).unwrap();
+        assert!(parser.line("LOCUS B 4 bp", &mut batch).is_err());
+        parser.line("//", &mut batch).unwrap();
+        assert!(parser.line(title, &mut batch).is_err());
+        let mut later_partition = Parser::new(&schema, false, true, vec![], false);
+        assert!(later_partition.line(title, &mut batch).is_err());
+    }
+
+    #[test]
+    fn declared_na_molecule_types_are_distinct_from_an_omitted_type() {
+        let schema = schema(false, None, true).unwrap();
+        for molecule in [
+            Some("NA"),
+            Some("ss-NA"),
+            Some("ds-NA"),
+            Some("ms-NA"),
+            None,
+        ] {
+            let mut parser = Parser::new(&schema, false, true, vec![], true);
+            parser
+                .start(&format!(
+                    "LOCUS A 4 bp {} linear UNA",
+                    molecule.unwrap_or("")
+                ))
+                .unwrap();
+            assert_eq!(
+                parser
+                    .record
+                    .header
+                    .get("molecule_type")
+                    .map(String::as_str),
+                molecule
+            );
+            assert_eq!(parser.record.header["division"], "UNA");
+        }
+    }
+
+    #[test]
+    fn organism_and_taxonomy_continuations_are_independent_of_projection() {
+        let all = schema(false, None, true).unwrap();
+        for name in ["organism", "taxonomy"] {
+            let selected = all.project(&[all.index_of(name).unwrap()]).unwrap();
+            for (lineage, expected) in [
+                ("Eukaryota; Fungi.", "Eukaryota; Fungi."),
+                ("Eukaryota.", "Eukaryota."),
+                (".", ""),
+            ] {
+                let mut parser = Parser::new(&selected, false, true, vec![], true);
+                parser.start("LOCUS A 4 bp DNA").unwrap();
+                parser.header("  ORGANISM  Example");
+                parser.header("            organism");
+                parser.header(&format!("            {lineage}"));
+                if name == "organism" {
+                    assert_eq!(parser.record.header["organism"], "Example organism");
+                    assert!(parser.record.taxonomy.is_empty());
+                } else {
+                    assert_eq!(parser.record.taxonomy, expected);
+                    assert!(!parser.record.header.contains_key("organism"));
+                }
+            }
         }
     }
 
@@ -474,7 +619,7 @@ mod tests {
                     .unwrap()])
                     .unwrap(),
             );
-            let mut parser = Parser::new(&selected, features, true, vec![]);
+            let mut parser = Parser::new(&selected, features, true, vec![], true);
             let mut batch = Batch::new(selected);
             for line in [
                 "LOCUS       A 100 bp DNA",

@@ -47,6 +47,7 @@ fn parse(
                 || matches!(op, "one-of" | "bond")
                 || op.is_empty()
                 || op.ends_with("..")
+                || op.ends_with("..one-of")
             {
                 return Err(ParseError::Unsupported);
             }
@@ -89,7 +90,9 @@ fn parse(
     };
     let bounds = if let Some((a, b)) = local.split_once('^') {
         let (a, b) = (position(a)?, position(b)?);
-        if a.checked_add(1) != Some(b) && !(circular && a == length && b == 1) {
+        // Only the referenced record can establish its length and topology.
+        let crosses_origin = b == 1 && (remote || (circular && a == length));
+        if a.checked_add(1) != Some(b) && !crosses_origin {
             return Err(ParseError::Invalid);
         }
         // A site contains no base. Only half-open coordinates can express it.
@@ -195,7 +198,16 @@ mod tests {
                 .parts
                 .is_none()
         );
-        for expr in ["0..3", "5..2", "join(1..3,)", "complement(1..3", "4^9"] {
+        for expr in [
+            "0..3",
+            "5..2",
+            "join(1..3,)",
+            "complement(1..3",
+            "4^9",
+            "100^1",
+            "AB123.1:4^9",
+            "6..unknown(10,11)",
+        ] {
             assert!(decode(expr, true, false, 100).is_err(), "{expr}");
         }
     }

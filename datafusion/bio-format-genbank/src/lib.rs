@@ -17,7 +17,9 @@ use datafusion::physical_plan::{
     stream::RecordBatchStreamAdapter,
     streaming::{PartitionStream, StreamingTableExec},
 };
-use datafusion_bio_format_core::{line_source::read_line, object_storage::ObjectStorageOptions};
+use datafusion_bio_format_core::{
+    companion::sanitize_location, line_source::read_line, object_storage::ObjectStorageOptions,
+};
 use reader::Parser;
 use std::sync::Arc;
 
@@ -147,7 +149,7 @@ impl TableProvider for GenBankTableProvider {
         };
         let slices = storage::partitions(&self.path, &self.opts, n)
             .await
-            .map_err(|e| DataFusionError::Execution(format!("{}: {e}", self.path)))?;
+            .map_err(|e| storage_error(&self.path, "planning scan", e))?;
         let partitions = slices
             .into_iter()
             .map(|slice| {
@@ -169,6 +171,21 @@ impl TableProvider for GenBankTableProvider {
             limit,
         )?))
     }
+}
+
+fn storage_error(
+    path: &str,
+    action: impl std::fmt::Display,
+    error: std::io::Error,
+) -> DataFusionError {
+    let display_path = sanitize_location(path);
+    // Storage backends can echo the request URL or its query in their error context.
+    let detail = if path == display_path {
+        error.to_string()
+    } else {
+        error.kind().to_string()
+    };
+    DataFusionError::Execution(format!("{display_path}: {action}: {detail}"))
 }
 
 #[derive(Clone, Debug)]
@@ -196,21 +213,22 @@ impl PartitionStream for Partition {
         let stream = try_stream! {
             if limit == Some(0) { return; }
             let path = &provider.path;
+            let display_path = sanitize_location(path);
             let mut src = slice.open(path, &provider.opts).await
-                .map_err(|e| DataFusionError::Execution(format!("{path}: {e}")))?;
-            let mut parser = Parser::new(&schema, provider.features, provider.zero, filters);
+                .map_err(|e| storage_error(path, "opening input", e))?;
+            let mut parser = Parser::new(&schema, provider.features, provider.zero, filters, slice.starts_at_file_beginning());
             let mut batch = batch::Batch::new(schema);
             let mut buf = Vec::new();
             let mut line = 0u64;
             let mut emitted = 0usize;
 
             while read_line(&mut src, &mut buf).await
-                .map_err(|e| DataFusionError::Execution(format!("{path} near line {line}: {e}")))? {
+                .map_err(|e| storage_error(path, format_args!("reading near line {line}"), e))? {
                 line += 1;
                 let text = std::str::from_utf8(&buf)
-                    .map_err(|e| DataFusionError::Execution(format!("{path} line {line}: {e}")))?;
+                    .map_err(|e| DataFusionError::Execution(format!("{display_path} line {line}: {e}")))?;
                 parser.line(text, &mut batch).map_err(|e| DataFusionError::Execution(
-                    format!("{path} LOCUS {} partition line {line}: {e}", parser.name())
+                    format!("{display_path} LOCUS {} partition line {line}: {e}", parser.name())
                 ))?;
                 let reached_limit = limit.is_some_and(|n| batch.rows + emitted >= n);
                 if reached_limit || batch.rows >= ctx.session_config().batch_size() || batch.bytes >= 8 * 1024 * 1024 {
@@ -219,11 +237,9 @@ impl PartitionStream for Partition {
                     if reached_limit { return; }
                 }
             }
-            if !parser.complete() {
-                Err(DataFusionError::Execution(format!(
-                    "{path} LOCUS {} partition line {line}: missing // terminator", parser.name()
-                )))?;
-            }
+            parser.finish().map_err(|e| DataFusionError::Execution(format!(
+                "{display_path} LOCUS {} partition line {line}: {e}", parser.name()
+            )))?;
             if batch.rows > 0 {
                 yield batch.finish()?;
             }

@@ -5,14 +5,16 @@ use std::{io::Write, sync::Arc};
 use tempfile::tempdir;
 
 const RECORD: &str = "LOCUS       A 100 bp DNA circular\r\nFEATURES             Location/Qualifiers\r\n     gene            1..5\r\n                     /note=\"line\r\n                     //\"\r\n     CDS             complement(join(2..3,6..8))\r\n                     /translation=\"MA\"\r\nORIGIN\r\n        1 acgta\r\n//\r\n";
+const RELEASE_HEADER: &str = "GBPLN1.SEQ          Genetic Sequence Data Bank\n                         October 15 2026\n\n                NCBI-GenBank Flat File Release 274.0\n\n                         Plant Sequences (Part 1)\n\n       32 loci,      3200 bases, from       32 reported sequences\n\n";
 
 #[tokio::test]
 async fn split_and_serial_scans_preserve_duplicates_and_counts() {
     let dir = tempdir().unwrap();
     // Every record appears twice. A set comparison would miss a lost duplicate.
-    let data = (0..32)
-        .map(|i| RECORD.replace("LOCUS       A", &format!("LOCUS       R{}", i / 2)))
-        .collect::<String>();
+    let mut data = String::from(RELEASE_HEADER);
+    data.extend(
+        (0..32).map(|i| RECORD.replace("LOCUS       A", &format!("LOCUS       R{}", i / 2))),
+    );
     for compressed in [false, true] {
         let path = dir.path().join(if compressed {
             "multi.gbk.bgz"
@@ -121,8 +123,9 @@ async fn gzip_records_preserve_residue_units_headers_and_taxonomy() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("mixed.gb.gz");
     let mut gzip = GzEncoder::new(std::fs::File::create(&path).unwrap(), Compression::fast());
+    gzip.write_all(RELEASE_HEADER.as_bytes()).unwrap();
     gzip.write_all(RECORD.as_bytes()).unwrap();
-    gzip.write_all(b"LOCUS       P 4 aa linear 01-JAN-2020\n  ORGANISM  Example organism\n            First group;\n            Second group.\nORIGIN\n        1 mkwv\n//\n").unwrap();
+    gzip.write_all(b"LOCUS       P 4 aa linear 01-JAN-2020\n  ORGANISM  Example organism\n            strain A\n            First group;\n            Second group.\nORIGIN\n        1 mkwv\n//\n").unwrap();
     gzip.finish().unwrap();
 
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
@@ -143,7 +146,7 @@ async fn gzip_records_preserve_residue_units_headers_and_taxonomy() {
     assert_eq!(column("sequence").as_string::<i64>().value(1), "MKWV");
     assert_eq!(
         column("organism").as_string::<i32>().value(1),
-        "Example organism"
+        "Example organism strain A"
     );
     let taxonomy = column("taxonomy").as_list::<i32>();
     assert!(taxonomy.is_null(0));
@@ -202,6 +205,132 @@ async fn protein_features_preserve_closed_coordinates_and_promote_first_qualifie
     assert_eq!(site.len(), 1);
     for name in ["start", "end"] {
         assert!(site.as_struct().column_by_name(name).unwrap().is_null(0));
+    }
+}
+
+#[tokio::test]
+async fn feature_scan_preserves_fuzzy_ranges_and_remote_origin_sites() {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::Int64Type;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("locations.gb");
+    let locations = [
+        "6..one-of(10,11)",
+        "one-of(1,2)..5",
+        "join(1..5,AB123456.1:100^1)",
+    ];
+    let mut record =
+        String::from("LOCUS A 20 bp DNA linear\nFEATURES             Location/Qualifiers\n");
+    for location in locations {
+        record.push_str(&format!("     gene            {location}\n"));
+    }
+    record.push_str("//\n");
+    std::fs::write(&path, record).unwrap();
+    let ctx = SessionContext::new();
+    let provider =
+        GenBankTableProvider::new(path.display().to_string(), None, "features", None, true)
+            .unwrap();
+    let batches = ctx
+        .read_table(Arc::new(provider))
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let batch = &batches[0];
+    let column = |name| batch.column_by_name(name).unwrap();
+    assert_eq!(
+        column("location")
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        locations.map(Some)
+    );
+    for name in ["start", "end", "strand", "parts"] {
+        assert!(column(name).is_null(0) && column(name).is_null(1), "{name}");
+    }
+    for name in ["start", "end"] {
+        assert!(column(name).is_null(2), "{name}");
+    }
+    let parts = column("parts").as_list::<i32>().value(2);
+    for (name, local) in [("start", 0), ("end", 5)] {
+        let bounds = parts
+            .as_struct()
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        assert_eq!(bounds.iter().collect::<Vec<_>>(), [Some(local), None]);
+    }
+}
+
+#[tokio::test]
+async fn authenticated_http_errors_show_only_the_display_path() {
+    use datafusion_bio_format_core::object_storage::{CompressionType, ObjectStorageOptions};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    for (auto_detect, status, body, expected) in [
+        (false, "200 OK", b"broken\n".as_slice(), "expected LOCUS"),
+        (false, "200 OK", b"LOCUS A 4 bp\n", "missing // terminator"),
+        (false, "200 OK", b"\xff\n", "utf-8"),
+        (false, "403 Forbidden", b"denied", "permission denied"),
+        (true, "403 Forbidden", b"denied", "planning scan"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!(
+            "http://test-user:test-password@{address}/example.gb?sig=test-signature#test-fragment"
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            assert!(request.contains("test-signature"), "{request}");
+            while lines
+                .next_line()
+                .await
+                .unwrap()
+                .is_some_and(|line| !line.is_empty())
+            {}
+            let headers = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(headers.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+        });
+        let opts = ObjectStorageOptions {
+            compression_type: (!auto_detect).then_some(CompressionType::NONE),
+            max_retries: Some(0),
+            timeout: Some(5),
+            ..Default::default()
+        };
+        let provider = GenBankTableProvider::new(url, Some(opts), "records", None, true).unwrap();
+        let plan = provider.scan(&ctx.state(), None, &[], None).await;
+        let error = if auto_detect {
+            plan.unwrap_err()
+        } else {
+            datafusion::physical_plan::collect(plan.unwrap(), ctx.task_ctx())
+                .await
+                .unwrap_err()
+        }
+        .to_string();
+        server.await.unwrap();
+        assert!(
+            error.contains(&format!("http://{address}/example.gb")),
+            "{error}"
+        );
+        assert!(error.contains(expected), "{error}");
+        for secret in [
+            "test-user",
+            "test-password",
+            "sig=",
+            "test-signature",
+            "test-fragment",
+        ] {
+            assert!(!error.contains(secret), "{error}");
+        }
     }
 }
 

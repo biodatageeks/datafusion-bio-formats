@@ -97,6 +97,10 @@ pub(crate) enum Slice {
 }
 
 impl Slice {
+    pub(crate) fn starts_at_file_beginning(&self) -> bool {
+        !matches!(self, Self::Range(_, range) if range.start != 0)
+    }
+
     pub(crate) async fn open(
         &self,
         path: &str,
