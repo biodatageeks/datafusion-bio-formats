@@ -10,6 +10,8 @@ use std::{io, ops::Range, sync::Arc};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio_util::io::StreamReader;
 
+const MAX_BOUNDARY_LOOKAHEAD: u64 = 64 * 1024;
+
 #[derive(Debug, Clone)]
 enum Source {
     Local(String),
@@ -64,28 +66,34 @@ impl Layout {
         .await?;
         Ok(Box::new(BufReader::new(reader.take(r.end - r.start))))
     }
-    async fn align(&self, target: u64) -> io::Result<u64> {
+    async fn align(&self, target: u64, lookahead: u64) -> io::Result<Option<u64>> {
         // Look back four bytes for "//\r\n" plus one for the preceding newline.
         // Discarding the first partial line then preserves a terminator ending
         // at the target and keeps an indented "//" from looking like one.
         let mut pos = target.saturating_sub(5);
-        let mut reader = self.lines(pos..self.logical).await?;
+        let end = target.saturating_add(lookahead).min(self.logical);
+        let mut reader = self.lines(pos..end).await?;
         let mut line = Vec::new();
         if pos > 0 {
             pos += reader.read_until(b'\n', &mut line).await? as u64;
         }
-        while pos < self.logical {
+        while pos < end {
             line.clear();
             let n = reader.read_until(b'\n', &mut line).await?;
             if n == 0 {
                 break;
             }
             pos += n as u64;
-            if pos >= target && line.trim_ascii_end() == b"//" {
-                return Ok(pos);
+            // A window ending in the middle of a line cannot establish a boundary.
+            if pos >= target
+                && pos < self.logical
+                && line.ends_with(b"\n")
+                && line.trim_ascii_end() == b"//"
+            {
+                return Ok(Some(pos));
             }
         }
-        Ok(self.logical)
+        Ok(None)
     }
 }
 
@@ -262,10 +270,12 @@ pub(crate) async fn partitions(
         if target >= logical {
             break;
         }
-        let end = layout.align(target).await?;
-        if end == logical {
-            break;
-        }
+        let Some(end) = layout
+            .align(target, stride.min(MAX_BOUNDARY_LOOKAHEAD))
+            .await?
+        else {
+            continue;
+        };
         slices.push(Slice::Range(layout.clone(), start..end));
         start = end;
     }
@@ -280,6 +290,45 @@ pub(crate) async fn partitions(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn boundary_misses_leave_whole_records_in_their_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.gb");
+        let window = MAX_BOUNDARY_LOOKAHEAD as usize;
+        let first = format!(
+            "LOCUS A 1 bp\nCOMMENT     {}\n//\n",
+            "x".repeat(6 * window + 1024)
+        );
+        let second = format!(
+            "LOCUS B 1 bp\nCOMMENT     {}\n//\n",
+            "y".repeat(2 * window - 1024)
+        );
+        let input = format!("{first}{second}");
+        std::fs::write(&path, &input).unwrap();
+        let path = path.to_str().unwrap();
+        let opts = ObjectStorageOptions::default();
+
+        // The middle of A is too far from its terminator to split there.
+        assert!(matches!(
+            partitions(path, &opts, 2).await.unwrap().as_slice(),
+            [Slice::Whole]
+        ));
+        // The third candidate is close enough. The earlier misses still belong to A.
+        let slices = partitions(path, &opts, 4).await.unwrap();
+        assert_eq!(slices.len(), 2);
+        for (slice, expected) in slices.iter().zip([first, second]) {
+            let mut actual = String::new();
+            slice
+                .open(path, &opts)
+                .await
+                .unwrap()
+                .read_to_string(&mut actual)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[tokio::test]
     async fn bgzf_ranges_and_record_terminators_at_block_boundaries() {
@@ -315,9 +364,17 @@ mod tests {
                 .unwrap();
             assert_eq!(bytes, data[range.start as usize..range.end as usize]);
         }
-        assert_eq!(layout.align(7).await.unwrap(), 7);
+        assert_eq!(
+            layout.align(7, MAX_BOUNDARY_LOOKAHEAD).await.unwrap(),
+            Some(7)
+        );
         // Offset 13 follows an indented "//". The next real terminator ends at 17.
-        assert_eq!(layout.align(13).await.unwrap(), 17);
-        assert_eq!(layout.align(17).await.unwrap(), 17);
+        assert_eq!(layout.align(13, 4).await.unwrap(), Some(17));
+        // The window ends just after the slashes, before the CRLF.
+        assert_eq!(layout.align(13, 2).await.unwrap(), None);
+        assert_eq!(
+            layout.align(17, MAX_BOUNDARY_LOOKAHEAD).await.unwrap(),
+            Some(17)
+        );
     }
 }

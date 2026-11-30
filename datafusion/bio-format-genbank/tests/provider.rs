@@ -158,6 +158,83 @@ async fn gzip_records_preserve_residue_units_headers_and_taxonomy() {
 }
 
 #[tokio::test]
+async fn origin_gaps_preserve_feature_positions() {
+    use datafusion::arrow::array::AsArray;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("gapped.gb");
+    std::fs::write(&path, "LOCUS A 5 bp DNA\nFEATURES             Location/Qualifiers\n     misc_feature    5\nORIGIN\n        1 ac-\n        4 g t\n//\n").unwrap();
+    let ctx = SessionContext::new();
+    for view in ["records", "features"] {
+        let provider =
+            GenBankTableProvider::new(path.display().to_string(), None, view, None, true).unwrap();
+        ctx.register_table(view, Arc::new(provider)).unwrap();
+    }
+    let batches = ctx
+        .sql(
+            r#"SELECT sequence, substr(sequence, start + 1, "end" - start) AS residue
+        FROM records JOIN features ON name = record_id"#,
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].column(0).as_string::<i64>().value(0), "AC-GT");
+    assert_eq!(batches[0].column(1).as_string::<i64>().value(0), "T");
+
+    std::fs::write(&path, "LOCUS A 3 bp DNA\nORIGIN\n        1 a1c\n//\n").unwrap();
+    let err = ctx
+        .sql("SELECT sequence FROM records")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid symbol in ORIGIN"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn blank_and_absent_identifiers_are_sql_null() {
+    use datafusion::arrow::array::AsArray;
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("identifiers.gb");
+    std::fs::write(&path, "LOCUS A 1 bp\nACCESSION   \nVERSION\n//\nLOCUS B 1 bp\n//\nLOCUS C 1 bp\nACCESSION   ID1 ID2\nVERSION     ID1.1 GI:1\n//\n").unwrap();
+    let ctx = SessionContext::new();
+    let provider =
+        GenBankTableProvider::new(path.display().to_string(), None, "records", None, true).unwrap();
+    ctx.register_table("gb", Arc::new(provider)).unwrap();
+    let rows = ctx
+        .sql("SELECT name FROM gb WHERE accession IS NULL AND version IS NULL ORDER BY name")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0]
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("A"), Some("B")]
+    );
+    let rows = ctx
+        .sql("SELECT accession, version FROM gb WHERE name = 'C'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(rows[0].column(0).as_string::<i32>().value(0), "ID1");
+    assert_eq!(rows[0].column(1).as_string::<i32>().value(0), "ID1.1");
+}
+
+#[tokio::test]
 async fn protein_features_preserve_closed_coordinates_and_promote_first_qualifier() {
     use datafusion::arrow::array::{Array, AsArray};
     use datafusion::arrow::datatypes::Int64Type;

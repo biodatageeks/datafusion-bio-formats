@@ -100,10 +100,20 @@ fn parse(
     } else {
         let (a, b) = local.split_once("..").unwrap_or((local, local));
         let (a, b) = (position(a)?, position(b)?);
-        if b < a {
+        let start = if a <= b {
+            a
+        } else if circular && !remote && a <= length {
+            // A descending local range on a circle is shorthand for join(a..length,1..b).
+            parts.push(Part {
+                start: Some(a - i64::from(zero)),
+                end: Some(length),
+                reverse: false,
+            });
+            1
+        } else {
             return Err(ParseError::Invalid);
-        }
-        Some((a - i64::from(zero), b))
+        };
+        Some((start - i64::from(zero), b))
     };
     let (start, end) = bounds.filter(|_| !remote).unzip();
     parts.push(Part {
@@ -183,6 +193,26 @@ mod tests {
         let result = decode("join(1..4,complement(10..20))", true, false, 100).unwrap();
         assert_eq!(result.bounds, Some((0, 20)));
         assert_eq!(result.reverse, None);
+    }
+
+    #[test]
+    fn descending_circular_range_matches_an_explicit_join_across_the_origin() {
+        for zero in [true, false] {
+            for (shorthand, expanded) in [
+                ("18..2", "join(18..20,1..2)"),
+                ("complement(18..2)", "complement(join(18..20,1..2))"),
+            ] {
+                let loc = decode(shorthand, zero, true, 20).unwrap();
+                let expected = decode(expanded, zero, true, 20).unwrap();
+                assert_eq!(loc.bounds, None);
+                assert_eq!(loc.parts.as_ref().unwrap().len(), 2);
+                assert_eq!(loc.parts, expected.parts);
+                assert_eq!(loc.reverse, expected.reverse);
+            }
+        }
+        assert!(decode("18..2", true, false, 20).is_err());
+        assert!(decode("21..2", true, true, 20).is_err());
+        assert!(decode("REMOTE.1:18..2", true, true, 20).is_err());
     }
 
     #[test]

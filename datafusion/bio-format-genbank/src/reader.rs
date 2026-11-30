@@ -219,7 +219,10 @@ impl Parser {
         };
         if self.columns.contains(key) {
             let value = if matches!(key, "version" | "accession") {
-                value.split_whitespace().next().unwrap_or("")
+                let Some(identifier) = value.split_whitespace().next() else {
+                    return;
+                };
+                identifier
             } else {
                 value
             };
@@ -461,11 +464,7 @@ impl Parser {
                 Section::Features => self.feature_line(s, batch)?,
                 Section::Origin => {
                     if let Some(seq) = &mut self.record.sequence {
-                        seq.extend(
-                            s.bytes()
-                                .filter(u8::is_ascii_alphabetic)
-                                .map(|c| c.to_ascii_uppercase() as char),
-                        );
+                        append_sequence_line(seq, s)?;
                     }
                 }
                 _ => {}
@@ -474,7 +473,22 @@ impl Parser {
         Ok(())
     }
 }
-// Lineages use semicolon delimiters, except when only the top-level group is present.
+
+fn append_sequence_line(sequence: &mut String, line: &str) -> Result<()> {
+    let mut fields = line.split_ascii_whitespace().peekable();
+    fields.next_if(|field| field.bytes().all(|b| b.is_ascii_digit()));
+    for symbol in fields.flat_map(str::bytes) {
+        match symbol {
+            b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'.' | b'*' | b'?' => {
+                sequence.push(char::from(symbol.to_ascii_uppercase()));
+            }
+            _ => return Err(err("invalid symbol in ORIGIN sequence")),
+        }
+    }
+    Ok(())
+}
+
+// A single top-level group has no semicolon. Update this list if INSDC adds a group.
 fn starts_lineage(value: &str) -> bool {
     value.contains(';')
         || matches!(
