@@ -145,6 +145,13 @@ fn evaluate_binary_filter<T: GffRecordTrait>(
                 let record_value = record.strand();
                 evaluate_string_comparison(&record_value, literal, &binary_expr.op)
             }
+            "phase" => {
+                if let Some(phase) = record.phase() {
+                    evaluate_numeric_comparison(phase as f64, literal, &binary_expr.op)
+                } else {
+                    false // '.' is read as null, which matches no comparison
+                }
+            }
             _ => {
                 // Attribute-based filter
                 evaluate_attribute_filter(field_name, attributes_str, literal, &binary_expr.op)
@@ -209,6 +216,10 @@ fn evaluate_in_list_filter<T: GffRecordTrait>(
             "type" => values.contains(&record.ty()),
             "source" => values.contains(&record.source()),
             "strand" => values.contains(&record.strand()),
+            "phase" => match record.phase() {
+                Some(phase) => values.contains(&phase.to_string()),
+                None => return false, // null matches neither IN nor NOT IN
+            },
             // Attribute fields
             other => extract_attribute_value(other, attributes_str)
                 .map(|v| values.contains(&v))
