@@ -163,8 +163,10 @@ impl StagedDecoder for GffDecoder {
         }
         // A line whose start, end or score is not a number is not a record either. It is
         // skipped here, for every query alike, so no later conversion can fail on it.
-        let field = |index: usize| &line[fields[index].start..fields[index].end];
-        if !is_coordinate(field(START)) || !is_coordinate(field(END)) || !is_score(field(SCORE)) {
+        if !is_coordinate(line, &fields[START])
+            || !is_coordinate(line, &fields[END])
+            || !is_score(&line[fields[SCORE].start..fields[SCORE].end])
+        {
             log::debug!("Skipping GFF line with an invalid start, end or score");
             return Ok(false);
         }
@@ -236,18 +238,47 @@ impl StagedDecoder for GffDecoder {
 
 /// Whether `str::parse::<u64>` accepts the bytes: the test of a start or end field. A
 /// value past `u32::MAX` is a coordinate too; the scan fails if such a record is emitted.
-#[inline]
-fn is_coordinate(bytes: &[u8]) -> bool {
-    if !bytes.is_empty() && bytes.len() <= 19 && bytes.iter().all(u8::is_ascii_digit) {
-        return true;
+///
+/// Every record passes through here, so the usual case (up to sixteen digits, with
+/// sixteen bytes of line to load) is tested on one 128-bit word, without a branch that
+/// depends on the number of digits.
+#[inline(always)]
+fn is_coordinate(line: &[u8], field: &Range<usize>) -> bool {
+    const ZEROS: u128 = u128::from_le_bytes([b'0'; 16]);
+    const HIGH: u128 = u128::from_le_bytes([0xf0; 16]);
+    const SIX: u128 = u128::from_le_bytes([6; 16]);
+    let len = field.end - field.start;
+    if let Some(bytes) = line.get(field.start..field.start + 16)
+        && (1..=16).contains(&len)
+    {
+        let word = u128::from_le_bytes(bytes.try_into().expect("sixteen bytes"));
+        // Keep the field's bytes and read every byte after it as the digit zero.
+        let mask = u128::MAX >> (8 * (16 - len));
+        let word = (word & mask) | (ZEROS & !mask);
+        // A digit has the high half 3, and still has it after adding six.
+        if word & HIGH == ZEROS && word.wrapping_add(SIX) & HIGH == ZEROS {
+            return true;
+        }
     }
+    parses_as_u64(&line[field.start..field.end])
+}
+
+/// `str::parse::<u64>` on bytes, for the fields the fast test does not settle.
+#[inline(never)]
+fn parses_as_u64(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| text.parse::<u64>().is_ok())
 }
 
 /// Whether the bytes are a score: `.` or what `str::parse::<f32>` accepts.
-#[inline]
+#[inline(always)]
 fn is_score(bytes: &[u8]) -> bool {
-    bytes == b"." || std::str::from_utf8(bytes).is_ok_and(|text| text.parse::<f32>().is_ok())
+    (bytes.len() == 1 && bytes[0] == b'.') || parses_as_f32(bytes)
+}
+
+/// `str::parse::<f32>` on bytes.
+#[inline(never)]
+fn parses_as_f32(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| text.parse::<f32>().is_ok())
 }
 
 /// `str::parse::<u32>` on bytes, with a fast path for plain digits.
@@ -670,6 +701,42 @@ mod tests {
             append_attribute_value(&mut builder, value.as_bytes()).unwrap();
             let array = builder.finish();
             assert_eq!(array.value(0), decode_attribute_value(value).as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_coordinate_is_what_parses_as_u64() {
+        let tail = "\t.\t+\t.\tID=a;Name=b;note=long enough";
+        for (text, expected) in [
+            ("0", true),
+            ("7", true),
+            ("123456789", true),
+            ("1234567890123456", true),
+            ("12345678901234567", true),
+            ("18446744073709551615", true),
+            ("18446744073709551616", false),
+            ("+5", true),
+            ("", false),
+            ("-5", false),
+            ("12a4", false),
+            ("1:", false),
+            ("1/", false),
+            ("1 ", false),
+            ("\u{0661}", false),
+        ] {
+            assert_eq!(
+                text.parse::<u64>().is_ok(),
+                expected,
+                "reference for {text:?}"
+            );
+            // Once with a long line behind the field, once with the field at its end.
+            for line in [format!("{text}{tail}"), text.to_string()] {
+                assert_eq!(
+                    is_coordinate(line.as_bytes(), &(0..text.len())),
+                    expected,
+                    "{line:?}"
+                );
+            }
         }
     }
 
