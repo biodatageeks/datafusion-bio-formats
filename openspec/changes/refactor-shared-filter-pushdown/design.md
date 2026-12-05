@@ -20,8 +20,8 @@ code, on the raw record, before the values are converted for output.
 flowchart TB
   subgraph NOW["Today: decided per record, in each format crate"]
     direction TB
-    A1["Read record"] --> A2["Split and parse fixed fields"]
-    A2 --> A3{"Hand-written evaluator on RAW values<br/>own rules for =, IN, NULL, floats<br/>own attribute lookup"}
+    A0["Indexed scan only<br/>chrom, start, end filters become index regions"] --> A1["Read record<br/>index query, ownership check"] --> A2["Split and parse fixed fields"]
+    A2 --> A3{"Hand-written evaluator on RAW values<br/>own rules for =, IN, NULL, floats<br/>own attribute lookup<br/>ALL pushed filters, also those the index answered"}
     A3 -- reject --> A4["Row skipped"]
     A3 -- keep --> A5["Convert to OUTPUT values<br/>coordinate shift, decoding, joined keys<br/>parse attributes"]
     A5 --> A6["Append all columns to builders"]
@@ -29,8 +29,8 @@ flowchart TB
   end
   subgraph NEW["Proposed: decided per batch, in core"]
     direction TB
-    B1["Read record"] --> B2["StagedDecoder.push<br/>record kept, nothing decoded"]
-    B2 --> B3["Decode only the columns the filters read<br/>one decode group at a time, as OUTPUT values"]
+    B0["Indexed scan only<br/>planner turns chrom, start, end filters into index regions<br/>and reports them as ANSWERED"] --> B1["Read record<br/>index query, ownership check on raw position"] --> B2["StagedDecoder.push<br/>record kept, nothing decoded"]
+    B2 --> B3["Decode only the columns the REMAINING filters read<br/>answered filters are skipped<br/>one decode group at a time, as OUTPUT values"]
     B3 --> B4{"ScanFilter.keep<br/>DataFusion expressions<br/>on the emitted arrays"}
     B4 -- "keep mask" --> B5["Decode the rest of the projection<br/>kept rows only"]
     B5 --> B6["ScanFilter.finish<br/>remaining predicates, projection"]
@@ -45,6 +45,10 @@ flowchart TB
   in A5 but not in A3, drops rows before DataFusion can see them.
 - **Proposed** the decision (B4, B6) reads the arrays that are emitted, with DataFusion's
   own expression code, so there is nothing to keep in agreement.
+- **Indexed scans:** today the filters that produced the index query are evaluated again
+  for every record (A3), although nearly all records pass them. Proposed, the planner
+  reports them as answered (B0) and the scan evaluates only the remaining filters (B3,
+  decision 3). Without an index, B0 does not exist and every pushed filter is evaluated.
 - **Work done for a rejected row:** today A1 to A3; proposed B1 to B4, that is, the
   columns the filters read are built as arrays before it is dropped. No other column is
   decoded for a rejected row. This difference is the unmeasured cost discussed under Risks.
