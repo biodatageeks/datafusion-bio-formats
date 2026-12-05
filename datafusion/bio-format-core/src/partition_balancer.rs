@@ -40,6 +40,51 @@ pub struct PartitionAssignment {
     pub total_estimated_bytes: u64,
 }
 
+/// Narrows balanced sub-regions back to the bounds of the query region they were cut from.
+///
+/// [`balance_partitions`] splits a chromosome over its whole length: a one-sided query
+/// range is widened to the full chromosome and the last sub-region is open-ended. Without
+/// this step a split scan reads (and can fail on) records the query never asked for.
+/// A sub-region with nothing left is dropped. Chromosomes that have several query regions
+/// are left as they are.
+pub fn restrict_to_query_bounds(
+    assignments: Vec<PartitionAssignment>,
+    query_regions: &[GenomicRegion],
+) -> Vec<PartitionAssignment> {
+    assignments
+        .into_iter()
+        .map(|mut assignment| {
+            assignment.regions = assignment
+                .regions
+                .into_iter()
+                .filter_map(|region| {
+                    let mut same_chrom = query_regions.iter().filter(|q| q.chrom == region.chrom);
+                    match (same_chrom.next(), same_chrom.next()) {
+                        (Some(query), None) => restrict(region, query),
+                        _ => Some(region),
+                    }
+                })
+                .collect();
+            assignment
+        })
+        .collect()
+}
+
+fn restrict(mut region: GenomicRegion, query: &GenomicRegion) -> Option<GenomicRegion> {
+    region.start = match (region.start, query.start) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    region.end = match (region.end, query.end) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match (region.start, region.end) {
+        (Some(start), Some(end)) if start > end => None,
+        _ => Some(region),
+    }
+}
+
 /// Distribute genomic regions across `target_partitions` using linear-scan partitioning.
 ///
 /// # Algorithm
@@ -1077,5 +1122,47 @@ mod tests {
             max_scaffolds <= 8,
             "Max scaffolds on one partition = {max_scaffolds}, expected <= 8. Distribution: {scaffold_per_partition:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod restrict_to_query_bounds_tests {
+    use super::*;
+
+    fn region(start: Option<u64>, end: Option<u64>) -> GenomicRegion {
+        GenomicRegion {
+            chrom: "chr1".to_string(),
+            start,
+            end,
+            unmapped_tail: false,
+        }
+    }
+
+    #[test]
+    fn sub_regions_keep_the_query_bounds() {
+        let splits = vec![PartitionAssignment {
+            regions: vec![
+                region(Some(1), Some(5_000)),
+                region(Some(5_001), Some(9_000)),
+                region(Some(9_001), None),
+            ],
+            total_estimated_bytes: 0,
+        }];
+        let bounds = |query: GenomicRegion| -> Vec<(Option<u64>, Option<u64>)> {
+            restrict_to_query_bounds(splits.clone(), &[query])[0]
+                .regions
+                .iter()
+                .map(|r| (r.start, r.end))
+                .collect()
+        };
+        // `start <= 1000`: only the first sub-region is left, and it ends at 1000.
+        assert_eq!(bounds(region(None, Some(1_000))), [(Some(1), Some(1_000))]);
+        // `start >= 6000`: the first is dropped, the last stays open-ended.
+        assert_eq!(
+            bounds(region(Some(6_000), None)),
+            [(Some(6_000), Some(9_000)), (Some(9_001), None)]
+        );
+        // An unbounded query changes nothing.
+        assert_eq!(bounds(region(None, None)).len(), 3);
     }
 }

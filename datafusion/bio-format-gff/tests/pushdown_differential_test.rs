@@ -430,6 +430,18 @@ async fn csi_splits_a_single_large_contig_and_matches_post_scan() -> Result<()> 
     let ctx = register(path, &["ID"], true, 4).await?;
     let plan = ctx.table("gff").await?.create_physical_plan().await?;
     assert_eq!(plan.output_partitioning().partition_count(), 4);
+    // Independent baseline: every row of the split scan against a one-partition scan,
+    // duplicates included (the check below takes its expected rows from the split plan).
+    let all_rows = r#"SELECT start, "end", "ID" FROM gff ORDER BY start, "end", "ID""#;
+    let split = ctx.sql(all_rows).await?.collect().await?;
+    let single = register(path, &["ID"], true, 1).await?;
+    let unsplit = single.sql(all_rows).await?.collect().await?;
+    assert_eq!(split.iter().map(|b| b.num_rows()).sum::<usize>(), 20_000);
+    let render = datafusion::arrow::util::pretty::pretty_format_batches;
+    assert!(
+        render(&split)?.to_string() == render(&unsplit)?.to_string(),
+        "the split scan and the one-partition scan return different rows"
+    );
     let (checked, found) = check_file(path, &["ID"], true, 4, 2).await?;
     report(checked, found);
     Ok(())

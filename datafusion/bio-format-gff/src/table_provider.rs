@@ -328,7 +328,11 @@ impl TableProvider for GffTableProvider {
                     &self.contig_names,
                     &[], // GFF typically lacks contig length info
                 );
-                let assignments = balance_partitions(estimates, target_partitions);
+                let assignments =
+                    datafusion_bio_format_core::partition_balancer::restrict_to_query_bounds(
+                        balance_partitions(estimates, target_partitions),
+                        &regions,
+                    );
                 let num_partitions = assignments.len();
 
                 // Collect residual filters for record-level evaluation
