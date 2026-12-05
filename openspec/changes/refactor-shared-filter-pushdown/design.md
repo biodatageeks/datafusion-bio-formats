@@ -115,22 +115,53 @@ pub trait StagedDecoder {
     /// The decode group of a column; groups are tried in ascending order.
     /// The default puts every column in one group, which is always correct.
     fn group(&self, _column: usize) -> u8 { 0 }
-    /// Keeps one record for the current batch without decoding it.
+    /// Called once per scan with every column the filters or the projection can still
+    /// need. `push` may discard every other part of a record immediately.
+    fn prepare(&mut self, needed: &[usize]);
+    /// Keeps the needed parts of one record for the current round, undecoded.
     fn push(&mut self, record: Self::Pending) -> Result<()>;
+    /// Bytes currently held by `push`.
+    fn held_bytes(&self) -> usize;
     /// Decodes the given columns, in output representation, for the kept rows of the
-    /// current batch (`None` means every row).
+    /// current round (`None` means every row).
     fn decode(&mut self, columns: &[usize], keep: Option<&BooleanArray>) -> Result<Vec<ArrayRef>>;
 }
 ```
 
-The core driver, per batch:
+The core driver:
 
-1. `push` every record. Nothing is decoded yet.
-2. No filters left to evaluate: `decode` the projection once. This is the work done today.
-3. Otherwise, for each group in order that a remaining predicate reads: `decode` that
-   group's filter columns for the rows still kept, evaluate every predicate whose columns
-   are now all decoded, and drop the rows it rejects.
-4. `decode` the rest of the projection for the surviving rows.
+- **No filter to evaluate** (none pushed, or all answered by the index, decision 3): each
+  record is decoded straight into the output builders, as today. No record is held.
+- **Otherwise**, in rounds:
+  1. `push` records until `batch_size` rows or the byte budget is reached, whichever comes
+     first. Nothing is decoded yet.
+  2. For each group in order that a remaining predicate reads: `decode` that group's filter
+     columns for the rows still kept, evaluate every predicate whose columns are now all
+     decoded, and drop the rows it rejects.
+  3. `decode` the rest of the projection for the surviving rows and append them to the
+     output; the held records of the round are released.
+  4. Emit an output batch whenever `batch_size` surviving rows are gathered, and at the end
+     of the input.
+
+#### Batch size and memory
+
+- **Output batch size** is DataFusion's `datafusion.execution.batch_size` (8192 by default),
+  taken from the session configuration of the scan. No new setting is added for it.
+- **Held records are extra memory.** Today a record is decoded and dropped at once; here a
+  round of records is held until its filters have run. For lines of a few hundred bytes
+  that is a few megabytes per partition. For wide records it is not: 8192 long reads of
+  tens of kilobytes, or VCF lines with thousands of samples, are hundreds of megabytes.
+  The worst case is a narrow query over wide records, such as
+  `SELECT chrom, start FROM bam WHERE mapping_quality > 30` on long reads.
+- **Three rules bound it:**
+  - nothing is held when no filter is evaluated (first branch above);
+  - `prepare` tells the decoder which columns can still be needed, and `push` keeps only
+    those parts; in the example the sequence, qualities and tags are dropped at once;
+  - a round ends at the **byte budget** even if `batch_size` rows are not reached. Proposed
+    default: 32 MiB per partition, a constant in core that a format's read options can
+    override. The value is a starting point to be set by measurement (task 3.4).
+- **Resulting bound per partition:** the byte budget, plus one record (a single record
+  larger than the budget is processed alone), plus the output batch being built.
 
 Example, `SELECT gene_name FROM gff WHERE type = 'gene'`: `type` is decoded for every row,
 `gene_name` only for genes, and the other seven fixed columns never. The "value of column X"
@@ -248,7 +279,9 @@ checks both directions. A split scan is also compared row for row with a one-par
   - *Fallback.* Such a format keeps a raw prefilter (decision 4): the cheap per-record
     check runs first and may only reject a row it is certain about. Results still come from
     `ScanFilter`, so a mistake in the prefilter's "keep" direction costs time, not rows.
-- **Memory.** Stage two needs the pending records of one batch; bounded by batch size.
+- **Memory.** Records are held until their filters have run, which today's readers never
+  do. Bounded by the byte budget of decision 2, zero for scans that evaluate no filter;
+  the default budget is unmeasured.
 - **Different errors.** Malformed values now fail where they are decoded for output, not
   where a filter happened to read them. Covered by the conformance fixtures.
 - **`Exact` is tempting.** It is not part of this change; task 5.1 decides it per format
@@ -273,6 +306,8 @@ reverted alone, because old and new code do not share state.
 - **The performance budget.** Is 5% the right threshold, on which queries, and on which
   machine? Hosted CI runners are too noisy for a 5% decision; the numbers have to come from
   a fixed machine or from the benchmark framework (`add-benchmark-framework`).
+- **The byte budget.** Is 32 MiB per partition the right default, and should it be a
+  read option per format, a session setting, or both?
 - **Order of groups of similar cost.** BAM tags and sequence/qualities share a group in
   this design. Whether one should come first is a question for the benchmark in task 3.3.
 - **Run-time reordering.** A fixed group order ignores how many rows each step removes.

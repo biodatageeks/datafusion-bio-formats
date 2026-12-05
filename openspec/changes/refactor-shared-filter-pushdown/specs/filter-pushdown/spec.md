@@ -28,6 +28,14 @@ Arrow values the scan emits, and SHALL NOT contain their own predicate evaluatio
 - **WHEN** a query filters on a fixed column and selects an attribute column
 - **THEN** attributes are decoded only for the rows the fixed-column predicate keeps
 
+#### Scenario: Narrow query over wide records
+- **WHEN** a filtered query selects two fixed columns from a file whose records are tens of kilobytes each
+- **THEN** the scan holds at most the byte budget of undecoded record data per partition, plus one record, and emits batches of the session's `batch_size`
+
+#### Scenario: Scan without a filter to evaluate
+- **WHEN** no filter is pushed, or every pushed filter is answered by the index
+- **THEN** records are decoded directly into the output and none is held
+
 #### Scenario: Predicate answered by the index
 - **WHEN** an indexed scan is planned from `chrom = 'chr1' AND start >= 1000` and the query also filters on `type`
 - **THEN** the scan evaluates only the `type` predicate, and the result equals the one from the materialized table
