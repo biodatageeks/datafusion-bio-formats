@@ -1,0 +1,7 @@
+chr1	src	gene	10	15	-NaN	+	.	gene_id "g0";
+chr1	src	gene	20	25	NaN	+	.	gene_id "g1";
+chr1	src	gene	30	35	-0	+	.	gene_id "g2";
+chr1	src	gene	40	45	0	+	.	gene_id "g3";
+chr1	src	gene	50	55	1	+	.	gene_id "g4";
+chr1	src	gene	60	65	2.5	+	.	gene_id "g5";
+chr1	src	gene	70	75	.	+	.	gene_id "g6";

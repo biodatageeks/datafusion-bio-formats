@@ -275,3 +275,9 @@ async fn csi_without_contig_dictionary_matches_post_scan() -> Result<()> {
     // The CSI holds the bins but no chromosome names, so the file is read sequentially.
     check_all("tests/multi_chrom_no_dictionary.gtf.gz", &[1], 3).await
 }
+
+#[tokio::test]
+async fn nan_and_zero_scores_match_post_scan() -> Result<()> {
+    // DataFusion orders floats totally: NaN and -NaN differ, and so do 0 and -0.
+    check_all("tests/nan_scores.gtf", &[1], usize::MAX).await
+}

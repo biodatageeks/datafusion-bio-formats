@@ -12,6 +12,7 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::error::Result;
+use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::prelude::*;
 use datafusion_bio_format_gff::table_provider::GffTableProvider;
 use std::sync::Arc;
@@ -388,6 +389,36 @@ async fn last_base_of_a_tabix_index_matches_post_scan() -> Result<()> {
         checked += count;
         found.extend(differences);
     }
+    report(checked, found);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nan_and_zero_scores_match_post_scan() -> Result<()> {
+    // DataFusion orders floats totally: NaN and -NaN differ, and so do 0 and -0.
+    let (checked, found) = check_file(
+        "tests/fixtures/nan_scores.gff3",
+        &["ID"],
+        true,
+        1,
+        usize::MAX,
+    )
+    .await?;
+    report(checked, found);
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_index_is_used_and_matches_post_scan() -> Result<()> {
+    let path = "tests/fixtures/multi_chrom_csi.gff3.gz";
+    let ctx = register(path, &["ID"], true, 4).await?;
+    let plan = ctx.table("gff").await?.create_physical_plan().await?;
+    // A sequential read is one partition; an indexed read has one region per chromosome.
+    assert!(
+        plan.output_partitioning().partition_count() > 1,
+        "the CSI index was not used"
+    );
+    let (checked, found) = check_file(path, &["ID"], true, 4, 3).await?;
     report(checked, found);
     Ok(())
 }

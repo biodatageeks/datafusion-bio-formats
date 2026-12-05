@@ -1083,7 +1083,10 @@ pub fn estimate_sizes_from_tbi(
 /// BGZF-compressed, tabix-indexed GFF files. This is used when an index file (.tbi/.csi)
 /// is available and genomic region filters are present.
 pub struct IndexedGffReader {
-    reader: noodles_csi::io::IndexedReader<noodles_bgzf::io::Reader<File>, noodles_tabix::Index>,
+    reader: noodles_csi::io::IndexedReader<
+        noodles_bgzf::io::Reader<File>,
+        Box<dyn noodles_csi::BinningIndex + Send + Sync>,
+    >,
     contig_names: Vec<String>,
     contig_lookup: std::collections::HashSet<String>,
     max_position: u64,
@@ -1096,7 +1099,12 @@ impl IndexedGffReader {
     /// * `file_path` - Path to the BGZF-compressed GFF file (.gff3.gz)
     /// * `index_path` - Path to the TBI or CSI index file
     pub fn new(file_path: &str, index_path: &str) -> Result<Self, std::io::Error> {
-        let index = noodles_tabix::fs::read(index_path)?;
+        let index: Box<dyn noodles_csi::BinningIndex + Send + Sync> =
+            if index_path.ends_with(".csi") {
+                Box::new(noodles_csi::fs::read(index_path)?)
+            } else {
+                Box::new(noodles_tabix::fs::read(index_path)?)
+            };
 
         // Extract contig names from the index header
         let contig_names: Vec<String> = index
@@ -1120,10 +1128,8 @@ impl IndexedGffReader {
                 "GFF index has no reference sequence names",
             ));
         }
-        let reader = noodles_tabix::io::indexed_reader::Builder::default()
-            .set_index(index)
-            .build_from_path(Path::new(file_path))
-            .map_err(std::io::Error::other)?;
+        let file = File::open(Path::new(file_path))?;
+        let reader = noodles_csi::io::IndexedReader::new(file, index);
 
         Ok(Self {
             reader,

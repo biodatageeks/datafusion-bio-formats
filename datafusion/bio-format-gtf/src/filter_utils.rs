@@ -145,10 +145,14 @@ fn evaluate_binary_filter<T: GtfRecordTrait>(
             "type" => evaluate_string_comparison(record.ty(), literal, &binary_expr.op),
             "source" => evaluate_string_comparison(record.source(), literal, &binary_expr.op),
             "score" => {
-                if let Some(score) = record.score() {
-                    evaluate_numeric_comparison(score as f64, literal, &binary_expr.op)
-                } else {
-                    false
+                // NaN and signed zero compare differently under DataFusion's total order than
+                // under plain float comparison, so leave those records to DataFusion.
+                match record.score() {
+                    Some(score) if score.is_nan() || score == 0.0 => true,
+                    Some(score) => {
+                        evaluate_numeric_comparison(score as f64, literal, &binary_expr.op)
+                    }
+                    None => false,
                 }
             }
             "strand" => evaluate_string_comparison(record.strand(), literal, &binary_expr.op),
@@ -236,10 +240,11 @@ fn evaluate_in_list_filter<T: GtfRecordTrait>(
             "end" => values.contains(&record.end().to_string()),
             "type" => values.iter().any(|v| v == record.ty()),
             "source" => values.iter().any(|v| v == record.source()),
-            "score" => record
-                .score()
-                .map(|s| values.contains(&s.to_string()))
-                .unwrap_or(false),
+            "score" => match record.score() {
+                Some(score) if score.is_nan() || score == 0.0 => return true,
+                Some(score) => values.contains(&score.to_string()),
+                None => false,
+            },
             "strand" => values.iter().any(|v| v == record.strand()),
             "phase" => record
                 .phase()
@@ -282,6 +287,14 @@ fn evaluate_numeric_comparison(record_value: f64, literal: &ScalarValue, op: &Op
         ScalarValue::Int64(Some(val)) => *val as f64,
         _ => return true,
     };
+
+    // A NaN or zero float literal orders differently under DataFusion's total order than
+    // under plain float comparison, so leave those predicates to DataFusion.
+    if matches!(literal, ScalarValue::Float32(_) | ScalarValue::Float64(_))
+        && (literal_value.is_nan() || literal_value == 0.0)
+    {
+        return true;
+    }
 
     match op {
         Operator::Eq => record_value == literal_value,

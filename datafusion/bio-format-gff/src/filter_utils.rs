@@ -161,10 +161,14 @@ fn evaluate_binary_filter<T: GffRecordTrait>(
                 evaluate_string_comparison(&record_value, literal, &binary_expr.op)
             }
             "score" => {
-                if let Some(score) = record.score() {
-                    evaluate_numeric_comparison(score as f64, literal, &binary_expr.op)
-                } else {
-                    false // no score means it doesn't match numeric filters
+                // NaN and signed zero compare differently under DataFusion's total order than
+                // under plain float comparison, so leave those records to DataFusion.
+                match record.score() {
+                    Some(score) if score.is_nan() || score == 0.0 => true,
+                    Some(score) => {
+                        evaluate_numeric_comparison(score as f64, literal, &binary_expr.op)
+                    }
+                    None => false, // no score means it doesn't match numeric filters
                 }
             }
             "strand" => {
@@ -248,6 +252,7 @@ fn evaluate_in_list_filter<T: GffRecordTrait>(
             "type" => values.contains(&record.ty()),
             "source" => values.contains(&record.source()),
             "score" => match record.score() {
+                Some(score) if score.is_nan() || score == 0.0 => return true,
                 Some(score) => values.contains(&score.to_string()),
                 None => return false, // null matches neither IN nor NOT IN
             },
@@ -302,6 +307,14 @@ fn evaluate_numeric_comparison(
         ScalarValue::Int64(Some(val)) => *val as f64,
         _ => return true,
     };
+
+    // A NaN or zero float literal orders differently under DataFusion's total order than
+    // under plain float comparison, so leave those predicates to DataFusion.
+    if matches!(literal, ScalarValue::Float32(_) | ScalarValue::Float64(_))
+        && (literal_value.is_nan() || literal_value == 0.0)
+    {
+        return true;
+    }
 
     match op {
         datafusion::logical_expr::Operator::Eq => record_value == literal_value,
