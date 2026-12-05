@@ -161,14 +161,13 @@ impl GffTableProvider {
             if let Some((idx_path, idx_fmt)) = discover_gff_index(&file_path) {
                 debug!("Discovered GFF index: {idx_path} (format: {idx_fmt:?})");
                 // Read contig names from the index
-                let names = match IndexedGffReader::new(&file_path, &idx_path) {
-                    Ok(reader) => reader.contig_names().to_vec(),
+                match IndexedGffReader::new(&file_path, &idx_path) {
+                    Ok(reader) => (Some(idx_path), reader.contig_names().to_vec()),
                     Err(e) => {
-                        debug!("Failed to read GFF index contig names: {e}");
-                        Vec::new()
+                        debug!("GFF index is not usable, reading sequentially: {e}");
+                        (None, Vec::new())
                     }
-                };
-                (Some(idx_path), names)
+                }
             } else {
                 (None, Vec::new())
             }
@@ -323,13 +322,17 @@ impl TableProvider for GffTableProvider {
             if !regions.is_empty() {
                 // Use balanced partitioning with index size estimates
                 let target_partitions = state.config().target_partitions();
-                let estimates = crate::storage::estimate_sizes_from_tbi(
+                let estimates = crate::storage::estimate_sizes_from_index(
                     index_path,
                     &regions,
                     &self.contig_names,
                     &[], // GFF typically lacks contig length info
                 );
-                let assignments = balance_partitions(estimates, target_partitions);
+                let assignments =
+                    datafusion_bio_format_core::partition_balancer::restrict_to_query_bounds(
+                        balance_partitions(estimates, target_partitions),
+                        &regions,
+                    );
                 let num_partitions = assignments.len();
 
                 // Collect residual filters for record-level evaluation

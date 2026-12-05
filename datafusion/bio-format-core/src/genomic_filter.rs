@@ -21,6 +21,37 @@ pub struct GenomicRegion {
     pub unmapped_tail: bool,
 }
 
+impl GenomicRegion {
+    /// Turns the region into one an index query accepts, or `None` when it holds no record.
+    ///
+    /// `max_position` is the largest bound the index accepts in a query. The result covers
+    /// every record of the original region and may cover more: a lower bound of 0 is read
+    /// as 1, an upper bound at or past `max_position` is dropped, and a lower bound one
+    /// past `max_position` (the last base of the last bin, which a file can still hold) is
+    /// moved back onto it. Callers keep the original bounds for filtering and for deciding
+    /// which sub-region owns a record.
+    pub fn clamp_to_index(&self, max_position: u64) -> Option<GenomicRegion> {
+        let start = self.start.map(|start| start.max(1));
+        if self.end == Some(0) || start.is_some_and(|start| start > max_position.saturating_add(1))
+        {
+            return None;
+        }
+        if let (Some(start), Some(end)) = (start, self.end)
+            && start > end
+        {
+            return None;
+        }
+        let start = start.map(|start| start.min(max_position));
+        let end = self.end.filter(|&end| end < max_position);
+        Some(GenomicRegion {
+            chrom: self.chrom.clone(),
+            start,
+            end,
+            unmapped_tail: self.unmapped_tail,
+        })
+    }
+}
+
 /// Result of analyzing DataFusion filter expressions for genomic region information.
 #[derive(Debug, Clone)]
 pub struct GenomicFilterAnalysis {
@@ -353,6 +384,42 @@ fn scalar_to_u64(scalar: &ScalarValue) -> Option<u64> {
 mod tests {
     use super::*;
     use datafusion::logical_expr::{Between, col, lit};
+
+    #[test]
+    fn clamp_to_index_keeps_addressable_bounds_and_rejects_empty_ones() {
+        let region = |start, end| GenomicRegion {
+            chrom: "chr1".to_string(),
+            start,
+            end,
+            unmapped_tail: false,
+        };
+        let max = (1u64 << 29) - 1;
+        let bounds = |start, end| {
+            region(start, end)
+                .clamp_to_index(max)
+                .map(|clamped| (clamped.start, clamped.end))
+        };
+
+        assert_eq!(bounds(None, None), Some((None, None)));
+        assert_eq!(bounds(Some(10), Some(20)), Some((Some(10), Some(20))));
+        // `start >= 0` covers the whole chromosome.
+        assert_eq!(bounds(Some(0), None), Some((Some(1), None)));
+        // An upper bound the index cannot address is no bound at all.
+        assert_eq!(bounds(Some(5), Some(max)), Some((Some(5), None)));
+        assert_eq!(bounds(None, Some(4_000_000_000)), Some((None, None)));
+        // No position satisfies these.
+        assert_eq!(bounds(None, Some(0)), None);
+        assert_eq!(bounds(Some(0), Some(0)), None);
+        // The base after `max_position` is still in the last bin: query from the bin's
+        // last accepted bound instead of skipping it.
+        assert_eq!(bounds(Some(max + 1), None), Some((Some(max), None)));
+        assert_eq!(
+            bounds(Some(max + 1), Some(max + 1)),
+            Some((Some(max), None))
+        );
+        assert_eq!(bounds(Some(max + 2), None), None);
+        assert_eq!(bounds(Some(20), Some(10)), None);
+    }
 
     #[test]
     fn test_extract_chrom_eq() {

@@ -11,6 +11,25 @@ use noodles_gff as gff;
 use noodles_gff::feature::RecordBuf;
 use noodles_gff::feature::record_buf::Attributes;
 
+/// Decode a GFF3 attribute value after splitting it from the field delimiters.
+///
+/// Strips surrounding double quotes, then decodes every percent escape once.
+pub fn decode_attribute_value(value: &str) -> String {
+    let value = value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(value);
+    if !value.contains('%') {
+        return value.to_owned();
+    }
+
+    // Decode once so an escaped percent does not start a second escape.
+    // Invalid UTF-8 becomes U+FFFD, as urllib.parse.unquote and gffutils do.
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
 /// Unified GFF record that can hold different fast parser types
 pub enum UnifiedGffRecord {
     /// Record parsed with the optimized fast parser
@@ -912,6 +931,132 @@ impl GffLocalReader {
     }
 }
 
+/// Estimates compressed byte sizes per region from a TBI or CSI index.
+///
+/// A CSI is read with the CSI reader; the tabix estimator cannot parse one and would give
+/// every region the same size, which leaves a large chromosome unsplit.
+pub fn estimate_sizes_from_index(
+    index_path: &str,
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+    contig_names: &[String],
+    contig_lengths: &[u64],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
+    if index_path.ends_with(".csi")
+        && let Ok(index) = noodles_csi::fs::read(index_path)
+    {
+        return estimate_sizes_from_binning_index(&index, regions, contig_names, contig_lengths);
+    }
+    estimate_sizes_from_tbi(index_path, regions, contig_names, contig_lengths)
+}
+
+fn bin_end_position(bin_id: usize, min_shift: u8, depth: u8) -> Option<u64> {
+    (0..=depth).find_map(|level| {
+        let level_bin_count = 1usize << (level * 3);
+        let level_first_bin = (level_bin_count - 1) / 7;
+        let level_end_bin = level_first_bin + level_bin_count;
+
+        (level_first_bin..level_end_bin).contains(&bin_id).then(|| {
+            let bins_from_start = (bin_id - level_first_bin + 1) as u64;
+            let bin_span = 1u64 << (min_shift + (depth - level) * 3);
+            bins_from_start * bin_span
+        })
+    })
+}
+
+/// Estimates compressed byte sizes per region from the bins of a binning index.
+fn estimate_sizes_from_binning_index<I>(
+    index: &noodles_csi::binning_index::index::Index<I>,
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+    contig_names: &[String],
+    contig_lengths: &[u64],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate>
+where
+    I: noodles_csi::binning_index::index::reference_sequence::index::Index,
+{
+    use datafusion_bio_format_core::partition_balancer::RegionSizeEstimate;
+    use noodles_csi::binning_index::BinningIndex;
+
+    let min_shift = index.min_shift();
+    let depth = index.depth();
+    let leaf_bin_first = ((1usize << (depth * 3)) - 1) / 7;
+    let leaf_bin_last = leaf_bin_first + (1usize << (depth * 3)) - 1;
+    let leaf_bin_span = 1u64 << min_shift;
+
+    let contig_name_to_idx: std::collections::HashMap<&str, usize> = contig_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    regions
+        .iter()
+        .map(|region| {
+            let ref_idx = contig_name_to_idx.get(region.chrom.as_str()).copied();
+            let estimated_bytes = ref_idx
+                .and_then(|idx| {
+                    index.reference_sequences().get(idx).map(|ref_seq| {
+                        let mut min_offset = u64::MAX;
+                        let mut max_offset = 0u64;
+                        for (_bin_id, bin) in ref_seq.bins() {
+                            for chunk in bin.chunks() {
+                                let start = chunk.start().compressed();
+                                let end = chunk.end().compressed();
+                                min_offset = min_offset.min(start);
+                                max_offset = max_offset.max(end);
+                            }
+                        }
+                        max_offset.saturating_sub(min_offset)
+                    })
+                })
+                .unwrap_or(1);
+
+            let mut nonempty_bin_positions: Vec<u64> = ref_idx
+                .and_then(|idx| index.reference_sequences().get(idx))
+                .map(|ref_seq| {
+                    ref_seq
+                        .bins()
+                        .keys()
+                        .copied()
+                        .filter(|&bin_id| (leaf_bin_first..=leaf_bin_last).contains(&bin_id))
+                        .map(|bin_id| ((bin_id - leaf_bin_first) as u64) * leaf_bin_span + 1)
+                        .collect()
+                })
+                .unwrap_or_default();
+            nonempty_bin_positions.sort_unstable();
+
+            let contig_length = ref_idx
+                .and_then(|idx| contig_lengths.get(idx).copied())
+                .filter(|&len| len > 0)
+                .or_else(|| {
+                    nonempty_bin_positions
+                        .last()
+                        .map(|&max_pos| max_pos + leaf_bin_span - 1)
+                })
+                .or_else(|| {
+                    ref_idx
+                        .and_then(|idx| index.reference_sequences().get(idx))
+                        .and_then(|ref_seq| {
+                            ref_seq
+                                .bins()
+                                .keys()
+                                .copied()
+                                .filter_map(|bin_id| bin_end_position(bin_id, min_shift, depth))
+                                .max()
+                        })
+                });
+
+            RegionSizeEstimate {
+                region: region.clone(),
+                estimated_bytes,
+                contig_length,
+                unmapped_count: 0,
+                nonempty_bin_positions,
+                leaf_bin_span,
+            }
+        })
+        .collect()
+}
+
 /// Estimate compressed byte sizes per region from a TBI (tabix) index.
 ///
 /// Reads the tabix index and estimates the compressed byte range for each genomic region
@@ -1064,8 +1209,13 @@ pub fn estimate_sizes_from_tbi(
 /// BGZF-compressed, tabix-indexed GFF files. This is used when an index file (.tbi/.csi)
 /// is available and genomic region filters are present.
 pub struct IndexedGffReader {
-    reader: noodles_csi::io::IndexedReader<noodles_bgzf::io::Reader<File>, noodles_tabix::Index>,
+    reader: noodles_csi::io::IndexedReader<
+        noodles_bgzf::io::Reader<File>,
+        Box<dyn noodles_csi::BinningIndex + Send + Sync>,
+    >,
     contig_names: Vec<String>,
+    contig_lookup: std::collections::HashSet<String>,
+    max_position: u64,
 }
 
 impl IndexedGffReader {
@@ -1075,10 +1225,15 @@ impl IndexedGffReader {
     /// * `file_path` - Path to the BGZF-compressed GFF file (.gff3.gz)
     /// * `index_path` - Path to the TBI or CSI index file
     pub fn new(file_path: &str, index_path: &str) -> Result<Self, std::io::Error> {
-        let index = noodles_tabix::fs::read(index_path)?;
+        let index: Box<dyn noodles_csi::BinningIndex + Send + Sync> =
+            if index_path.ends_with(".csi") {
+                Box::new(noodles_csi::fs::read(index_path)?)
+            } else {
+                Box::new(noodles_tabix::fs::read(index_path)?)
+            };
 
         // Extract contig names from the index header
-        let contig_names = index
+        let contig_names: Vec<String> = index
             .header()
             .map(|h| {
                 h.reference_sequence_names()
@@ -1087,21 +1242,42 @@ impl IndexedGffReader {
                     .collect()
             })
             .unwrap_or_default();
+        let max_position =
+            (1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()))) - 1;
 
-        let reader = noodles_tabix::io::indexed_reader::Builder::default()
-            .set_index(index)
-            .build_from_path(Path::new(file_path))
-            .map_err(std::io::Error::other)?;
+        // Without a contig dictionary (a CSI may omit it) a chromosome name cannot be
+        // resolved, so region queries are impossible: report the index as unusable and let
+        // the caller read the file sequentially.
+        if contig_names.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GFF index has no reference sequence names",
+            ));
+        }
+        let file = File::open(Path::new(file_path))?;
+        let reader = noodles_csi::io::IndexedReader::new(file, index);
 
         Ok(Self {
             reader,
+            contig_lookup: contig_names.iter().cloned().collect(),
             contig_names,
+            max_position,
         })
     }
 
     /// Returns the contig names from the tabix index header.
     pub fn contig_names(&self) -> &[String] {
         &self.contig_names
+    }
+
+    /// Returns whether the index lists this chromosome.
+    pub fn has_contig(&self, name: &str) -> bool {
+        self.contig_lookup.contains(name)
+    }
+
+    /// Returns the largest position the index accepts as a query bound.
+    pub fn max_position(&self) -> u64 {
+        self.max_position
     }
 
     /// Query records overlapping a genomic region.

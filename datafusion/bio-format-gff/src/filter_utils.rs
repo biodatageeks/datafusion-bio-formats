@@ -64,41 +64,65 @@ fn can_push_down_gff_attribute_in_list(in_list_expr: &InList) -> bool {
     false
 }
 
-/// Evaluates filter expressions against a GFF record.
+/// Convert a 1-based GFF start to the coordinate system exposed to the query.
+pub(crate) fn start_in_output_coordinates(start: u32, zero_based: bool) -> u32 {
+    start.saturating_sub(u32::from(zero_based))
+}
+
+/// Evaluates filter expressions against a GFF record in the output coordinate system.
 /// Returns true if the record passes all filters, false otherwise.
 pub fn evaluate_filters_against_record<T: GffRecordTrait>(
     record: &T,
     filters: &[Expr],
     attributes_str: &str,
+    coordinate_system_zero_based: bool,
 ) -> bool {
     if filters.is_empty() {
         return true;
     }
 
-    filters
-        .iter()
-        .all(|filter| evaluate_single_filter(record, filter, attributes_str))
+    filters.iter().all(|filter| {
+        evaluate_single_filter(record, filter, attributes_str, coordinate_system_zero_based)
+    })
 }
 
 fn evaluate_single_filter<T: GffRecordTrait>(
     record: &T,
     filter: &Expr,
     attributes_str: &str,
+    coordinate_system_zero_based: bool,
 ) -> bool {
     match filter {
         // AND expressions
         Expr::BinaryExpr(binary_expr) if matches!(binary_expr.op, Operator::And) => {
-            evaluate_single_filter(record, &binary_expr.left, attributes_str)
-                && evaluate_single_filter(record, &binary_expr.right, attributes_str)
+            evaluate_single_filter(
+                record,
+                &binary_expr.left,
+                attributes_str,
+                coordinate_system_zero_based,
+            ) && evaluate_single_filter(
+                record,
+                &binary_expr.right,
+                attributes_str,
+                coordinate_system_zero_based,
+            )
         }
         // Other binary expressions: column op literal
-        Expr::BinaryExpr(binary_expr) => {
-            evaluate_binary_filter(record, binary_expr, attributes_str)
-        }
+        Expr::BinaryExpr(binary_expr) => evaluate_binary_filter(
+            record,
+            binary_expr,
+            attributes_str,
+            coordinate_system_zero_based,
+        ),
         Expr::Between(between_expr) => {
-            evaluate_between_filter(record, between_expr, attributes_str)
+            evaluate_between_filter(record, between_expr, coordinate_system_zero_based)
         }
-        Expr::InList(in_list_expr) => evaluate_in_list_filter(record, in_list_expr, attributes_str),
+        Expr::InList(in_list_expr) => evaluate_in_list_filter(
+            record,
+            in_list_expr,
+            attributes_str,
+            coordinate_system_zero_based,
+        ),
         _ => true, // Unsupported expressions are treated as pass-through
     }
 }
@@ -107,6 +131,7 @@ fn evaluate_binary_filter<T: GffRecordTrait>(
     record: &T,
     binary_expr: &datafusion::logical_expr::BinaryExpr,
     attributes_str: &str,
+    coordinate_system_zero_based: bool,
 ) -> bool {
     if let Expr::Column(column) = &*binary_expr.left
         && let Expr::Literal(literal, _) = &*binary_expr.right
@@ -119,7 +144,8 @@ fn evaluate_binary_filter<T: GffRecordTrait>(
                 evaluate_string_comparison(&record_value, literal, &binary_expr.op)
             }
             "start" => {
-                let record_value = record.start();
+                let record_value =
+                    start_in_output_coordinates(record.start(), coordinate_system_zero_based);
                 evaluate_numeric_comparison(record_value as f64, literal, &binary_expr.op)
             }
             "end" => {
@@ -135,15 +161,26 @@ fn evaluate_binary_filter<T: GffRecordTrait>(
                 evaluate_string_comparison(&record_value, literal, &binary_expr.op)
             }
             "score" => {
-                if let Some(score) = record.score() {
-                    evaluate_numeric_comparison(score as f64, literal, &binary_expr.op)
-                } else {
-                    false // no score means it doesn't match numeric filters
+                // NaN and signed zero compare differently under DataFusion's total order than
+                // under plain float comparison, so leave those records to DataFusion.
+                match record.score() {
+                    Some(score) if score.is_nan() || score == 0.0 => true,
+                    Some(score) => {
+                        evaluate_numeric_comparison(score as f64, literal, &binary_expr.op)
+                    }
+                    None => false, // no score means it doesn't match numeric filters
                 }
             }
             "strand" => {
                 let record_value = record.strand();
                 evaluate_string_comparison(&record_value, literal, &binary_expr.op)
+            }
+            "phase" => {
+                if let Some(phase) = record.phase() {
+                    evaluate_numeric_comparison(phase as f64, literal, &binary_expr.op)
+                } else {
+                    false // '.' is read as null, which matches no comparison
+                }
             }
             _ => {
                 // Attribute-based filter
@@ -157,7 +194,7 @@ fn evaluate_binary_filter<T: GffRecordTrait>(
 fn evaluate_between_filter<T: GffRecordTrait>(
     record: &T,
     between_expr: &Between,
-    _attributes_str: &str,
+    coordinate_system_zero_based: bool,
 ) -> bool {
     if let Expr::Column(column) = &*between_expr.expr
         && let (Expr::Literal(low_literal, _), Expr::Literal(high_literal, _)) =
@@ -168,7 +205,7 @@ fn evaluate_between_filter<T: GffRecordTrait>(
 
         return match field_name.as_str() {
             "start" => evaluate_between_comparison(
-                record.start() as f64,
+                start_in_output_coordinates(record.start(), coordinate_system_zero_based) as f64,
                 low_literal,
                 high_literal,
                 negated,
@@ -186,6 +223,7 @@ fn evaluate_in_list_filter<T: GffRecordTrait>(
     record: &T,
     in_list_expr: &InList,
     attributes_str: &str,
+    coordinate_system_zero_based: bool,
 ) -> bool {
     if let Expr::Column(column) = &*in_list_expr.expr {
         let field_name = &column.name;
@@ -206,9 +244,23 @@ fn evaluate_in_list_filter<T: GffRecordTrait>(
 
         let contains = match field_name.as_str() {
             "chrom" => values.contains(&record.reference_sequence_name()),
+            "start" => values.contains(
+                &start_in_output_coordinates(record.start(), coordinate_system_zero_based)
+                    .to_string(),
+            ),
+            "end" => values.contains(&record.end().to_string()),
             "type" => values.contains(&record.ty()),
             "source" => values.contains(&record.source()),
+            "score" => match record.score() {
+                Some(score) if score.is_nan() || score == 0.0 => return true,
+                Some(score) => values.contains(&score.to_string()),
+                None => return false, // null matches neither IN nor NOT IN
+            },
             "strand" => values.contains(&record.strand()),
+            "phase" => match record.phase() {
+                Some(phase) => values.contains(&phase.to_string()),
+                None => return false, // null matches neither IN nor NOT IN
+            },
             // Attribute fields
             other => extract_attribute_value(other, attributes_str)
                 .map(|v| values.contains(&v))
@@ -255,6 +307,16 @@ fn evaluate_numeric_comparison(
         ScalarValue::Int64(Some(val)) => *val as f64,
         _ => return true,
     };
+
+    // A NaN float literal orders differently under DataFusion's total order than under
+    // plain float comparison, so leave those predicates to DataFusion. A zero literal needs
+    // no such care: NaN and zero scores never reach here, and every other score compares
+    // the same with either sign of zero.
+    if matches!(literal, ScalarValue::Float32(_) | ScalarValue::Float64(_))
+        && literal_value.is_nan()
+    {
+        return true;
+    }
 
     match op {
         datafusion::logical_expr::Operator::Eq => record_value == literal_value,
@@ -312,7 +374,8 @@ fn extract_attribute_value(field_name: &str, attributes_str: &str) -> Option<Str
         return None;
     }
 
-    for pair in attributes_str.split(';') {
+    // A repeated key is emitted with its last value, so the filter reads the last one too.
+    for pair in attributes_str.rsplit(';') {
         if pair.is_empty() {
             continue;
         }
@@ -320,22 +383,7 @@ fn extract_attribute_value(field_name: &str, attributes_str: &str) -> Option<Str
             let key = &pair[..eq_pos];
             if key == field_name {
                 let value = &pair[eq_pos + 1..];
-
-                // Handle quoted and URL-encoded values
-                let decoded_value = if value.starts_with('"') && value.ends_with('"') {
-                    value[1..value.len() - 1].to_string()
-                } else if value.contains('%') {
-                    value
-                        .replace("%3B", ";")
-                        .replace("%3D", "=")
-                        .replace("%26", "&")
-                        .replace("%2C", ",")
-                        .replace("%09", "\t")
-                } else {
-                    value.to_string()
-                };
-
-                return Some(decoded_value);
+                return Some(crate::storage::decode_attribute_value(value));
             }
         }
     }
