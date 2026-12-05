@@ -1,0 +1,577 @@
+//! `ScanFilter`: pushed predicates compiled to DataFusion physical expressions and
+//! evaluated on the arrays the scan emits, one decode group at a time.
+
+use super::round::StagedDecoder;
+use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use datafusion::arrow::compute::{and, cast, prep_null_mask_filter};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
+use datafusion::catalog::Session;
+use datafusion::common::cast::as_boolean_array;
+use datafusion::common::{DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::execution_props::ExecutionProps;
+use datafusion::logical_expr::expr_rewriter::unnormalize_col;
+use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// The table columns a predicate reads, or `None` when it cannot be evaluated by a scan:
+/// it is volatile, reads no column, or reads one the table does not have.
+fn scan_columns(predicate: &Expr, schema: &Schema) -> Option<BTreeSet<usize>> {
+    if predicate.is_volatile() {
+        return None;
+    }
+    let mut columns = BTreeSet::new();
+    for column in predicate.column_refs() {
+        columns.insert(schema.index_of(&column.name).ok()?);
+    }
+    (!columns.is_empty()).then_some(columns)
+}
+
+/// Compiles a predicate without a session, as a check that DataFusion can evaluate it.
+fn compiles(predicate: &Expr, schema: &SchemaRef) -> bool {
+    let Ok(df_schema) = DFSchema::try_from(Arc::clone(schema)) else {
+        return false;
+    };
+    let context = SimplifyContext::builder()
+        .with_schema(Arc::new(df_schema.clone()))
+        .build();
+    let Ok(coerced) = ExprSimplifier::new(context).coerce(predicate.clone(), &df_schema) else {
+        return false;
+    };
+    create_physical_expr(
+        &coerced,
+        &df_schema,
+        &ExecutionProps::new(),
+        &PhysicalPlanningContext::default(),
+    )
+    .is_ok()
+}
+
+/// The one implementation of `TableProvider::supports_filters_pushdown`.
+///
+/// A filter is `Inexact` when the scan can evaluate it: it is not volatile, reads only
+/// columns of `schema`, and DataFusion can compile it. Everything else is `Unsupported`.
+/// `Exact` is never declared: DataFusion keeps its own filter above the scan, which is
+/// what allows the scan to skip a predicate it could not compile or that an index
+/// already answers.
+pub fn classify_filters(filters: &[&Expr], schema: &SchemaRef) -> Vec<TableProviderFilterPushDown> {
+    filters
+        .iter()
+        .map(|filter| {
+            let filter = unnormalize_col((*filter).clone());
+            if scan_columns(&filter, schema).is_some() && compiles(&filter, schema) {
+                TableProviderFilterPushDown::Inexact
+            } else {
+                TableProviderFilterPushDown::Unsupported
+            }
+        })
+        .collect()
+}
+
+/// The predicates evaluated once the columns of one decode group are available.
+pub struct FilterStage {
+    /// Table columns of the batch the predicates are evaluated on, ascending.
+    pub columns: Vec<usize>,
+    /// Schema of that batch.
+    pub schema: SchemaRef,
+    predicates: Vec<Arc<dyn PhysicalExpr>>,
+    /// The same predicates over the wide types of the columns, when one has a wide type.
+    wide: Option<(SchemaRef, Vec<Arc<dyn PhysicalExpr>>)>,
+}
+
+/// Pushed predicates, split into conjuncts and ordered by decode group.
+pub struct ScanFilter {
+    stages: Vec<FilterStage>,
+    raw_equalities: Vec<(usize, Vec<u8>)>,
+    predicates: usize,
+}
+
+impl std::fmt::Debug for ScanFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanFilter")
+            .field("stages", &self.stages.len())
+            .field("predicates", &self.predicates)
+            .field("raw_equalities", &self.raw_equalities.len())
+            .finish()
+    }
+}
+
+impl ScanFilter {
+    /// Compiles the pushed filters against the table schema. Returns `None` when there
+    /// is nothing to evaluate.
+    ///
+    /// `answered` lists the filters (by position) an indexed scan already guarantees;
+    /// they are not evaluated. Each remaining filter is split into its conjuncts, and a
+    /// conjunct that is volatile or cannot be compiled is skipped, which is safe because
+    /// the pushdown is `Inexact`. A conjunct belongs to the highest decode group among
+    /// the columns it reads.
+    pub fn try_new<D: StagedDecoder>(
+        session: &dyn Session,
+        filters: &[Expr],
+        scan_schema: &SchemaRef,
+        answered: &[usize],
+        decoder: &D,
+    ) -> Result<Option<Self>> {
+        // Conjuncts by group, with the table columns each one reads.
+        let mut by_group: Vec<Vec<(Expr, BTreeSet<usize>)>> = Vec::new();
+        for (position, filter) in filters.iter().enumerate() {
+            if answered.contains(&position) {
+                continue;
+            }
+            for conjunct in split_conjunction(filter) {
+                let conjunct = unnormalize_col(conjunct.clone());
+                let Some(columns) = scan_columns(&conjunct, scan_schema) else {
+                    continue;
+                };
+                if !compiles(&conjunct, scan_schema) {
+                    continue;
+                }
+                let group = columns
+                    .iter()
+                    .map(|&column| decoder.group(column))
+                    .max()
+                    .unwrap_or(0) as usize;
+                if by_group.len() <= group {
+                    by_group.resize_with(group + 1, Vec::new);
+                }
+                by_group[group].push((conjunct, columns));
+            }
+        }
+
+        let mut stages = Vec::new();
+        let mut raw_equalities = Vec::new();
+        let mut predicate_count = 0;
+        for conjuncts in by_group {
+            if conjuncts.is_empty() {
+                continue;
+            }
+            let columns: Vec<usize> = conjuncts
+                .iter()
+                .flat_map(|(_, columns)| columns.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            // A column with a wide type can carry NULL in place of a value it cannot
+            // hold, so it is nullable in the batch the predicates see.
+            let has_wide = columns
+                .iter()
+                .any(|&column| decoder.wide_type(column).is_some());
+            let schema = Arc::new(Schema::new(
+                columns
+                    .iter()
+                    .map(|&column| {
+                        let field = scan_schema.field(column).clone();
+                        match decoder.wide_type(column) {
+                            Some(_) => field.with_nullable(true),
+                            None => field,
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            ));
+            let wide_schema = has_wide.then(|| {
+                Arc::new(Schema::new(
+                    columns
+                        .iter()
+                        .map(|&column| {
+                            let field = scan_schema.field(column).clone();
+                            match decoder.wide_type(column) {
+                                Some(wide) => field.with_data_type(wide).with_nullable(true),
+                                None => field,
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                ))
+            });
+            let df_schema = DFSchema::try_from(Arc::clone(&schema))?;
+            let wide_df_schema = match &wide_schema {
+                Some(schema) => Some(DFSchema::try_from(Arc::clone(schema))?),
+                None => None,
+            };
+
+            let mut predicates = Vec::new();
+            let mut wide_predicates = Some(Vec::new());
+            for (conjunct, _) in conjuncts {
+                // DataFusion's own planner: coercion, then `create_physical_expr`.
+                let Ok(predicate) = session.create_physical_expr(conjunct.clone(), &df_schema)
+                else {
+                    continue;
+                };
+                predicates.push(predicate);
+                if let Some((column, literal)) = raw_equality(&conjunct, scan_schema, decoder) {
+                    raw_equalities.push((column, literal));
+                }
+                if let Some(wide_df_schema) = &wide_df_schema {
+                    match session.create_physical_expr(conjunct, wide_df_schema) {
+                        Ok(predicate) => {
+                            if let Some(wide_predicates) = &mut wide_predicates {
+                                wide_predicates.push(predicate);
+                            }
+                        }
+                        // Without the wide form a wide value cannot be decided: the row
+                        // is kept and fails if its column is emitted.
+                        Err(_) => wide_predicates = None,
+                    }
+                }
+            }
+            if predicates.is_empty() {
+                continue;
+            }
+            predicate_count += predicates.len();
+            stages.push(FilterStage {
+                columns,
+                schema,
+                predicates,
+                wide: wide_schema.zip(wide_predicates),
+            });
+        }
+        Ok((!stages.is_empty()).then_some(Self {
+            stages,
+            raw_equalities,
+            predicates: predicate_count,
+        }))
+    }
+
+    /// The stages, in the order they are evaluated.
+    pub fn stages(&self) -> &[FilterStage] {
+        &self.stages
+    }
+
+    /// Number of compiled predicates (conjuncts).
+    pub fn predicate_count(&self) -> usize {
+        self.predicates
+    }
+
+    /// Every table column a predicate reads.
+    pub fn columns(&self) -> BTreeSet<usize> {
+        self.stages
+            .iter()
+            .flat_map(|stage| stage.columns.iter().copied())
+            .collect()
+    }
+
+    /// Columns the scan must decode: the projection plus every column a predicate reads.
+    pub fn decode_set(&self, projection: &[usize]) -> Vec<usize> {
+        let mut columns = self.columns();
+        columns.extend(projection.iter().copied());
+        columns.into_iter().collect()
+    }
+
+    /// `(table column, bytes)` for every conjunct of the form `column = 'literal'` on a
+    /// column the format declares raw-identical: a record whose raw field differs is
+    /// certainly rejected. The same conjuncts are still evaluated by [`Self::keep`].
+    pub fn raw_equalities(&self) -> &[(usize, Vec<u8>)] {
+        &self.raw_equalities
+    }
+
+    /// Rows that survive the predicates of one stage, given a batch of the stage's
+    /// columns. The mask has no nulls: a predicate that evaluates to NULL rejects the
+    /// row, as a `WHERE` clause does.
+    pub fn keep(&self, stage: usize, decoded: &RecordBatch) -> Result<BooleanArray> {
+        let mut mask: Option<BooleanArray> = None;
+        for predicate in &self.stages[stage].predicates {
+            let value = predicate
+                .evaluate(decoded)?
+                .into_array(decoded.num_rows())?;
+            let value = as_boolean_array(&value)?;
+            let value = if value.null_count() > 0 {
+                prep_null_mask_filter(value)
+            } else {
+                value.clone()
+            };
+            mask = Some(match mask {
+                None => value,
+                Some(mask) => and(&mask, &value)?,
+            });
+        }
+        Ok(mask.expect("a filter stage has at least one predicate"))
+    }
+
+    /// Whether one row survives the predicates of a stage when the listed columns hold
+    /// values their own type cannot represent.
+    ///
+    /// `decoded` is the batch [`Self::keep`] saw (with NULL in place of those values) and
+    /// `wide` gives `(table column, value)` for the row. The predicates are evaluated
+    /// over the wide types, so the answer is the one the real values give. When that is
+    /// not possible the row is kept: the caller fails the scan if the row is emitted.
+    pub fn keep_wide(
+        &self,
+        stage: usize,
+        decoded: &RecordBatch,
+        row: usize,
+        wide: &[(usize, ScalarValue)],
+    ) -> Result<bool> {
+        let stage = &self.stages[stage];
+        let Some((schema, predicates)) = &stage.wide else {
+            return Ok(true);
+        };
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(stage.columns.len());
+        for (position, column) in stage.columns.iter().enumerate() {
+            let data_type = schema.field(position).data_type();
+            let array = match wide.iter().find(|(wide_column, _)| wide_column == column) {
+                Some((_, value)) => value.cast_to(data_type)?.to_array()?,
+                None => cast(&decoded.column(position).slice(row, 1), data_type)?,
+            };
+            columns.push(array);
+        }
+        let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
+        for predicate in predicates {
+            let value = predicate.evaluate(&batch)?.into_array(1)?;
+            let value = as_boolean_array(&value)?;
+            if value.is_null(0) || !value.value(0) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// `column = 'literal'` (either order) on a raw-identical column, as `(column, bytes)`.
+fn raw_equality<D: StagedDecoder>(
+    conjunct: &Expr,
+    schema: &Schema,
+    decoder: &D,
+) -> Option<(usize, Vec<u8>)> {
+    let Expr::BinaryExpr(binary) = conjunct else {
+        return None;
+    };
+    if binary.op != Operator::Eq {
+        return None;
+    }
+    let (column, literal) = match (binary.left.as_ref(), binary.right.as_ref()) {
+        (Expr::Column(column), Expr::Literal(literal, _))
+        | (Expr::Literal(literal, _), Expr::Column(column)) => (column, literal),
+        _ => return None,
+    };
+    let index = schema.index_of(&column.name).ok()?;
+    if !decoder.raw_identical(index) {
+        return None;
+    }
+    match literal {
+        ScalarValue::Utf8(Some(text))
+        | ScalarValue::LargeUtf8(Some(text))
+        | ScalarValue::Utf8View(Some(text)) => Some((index, text.as_bytes().to_vec())),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pushdown::round::FieldDecoder;
+    use datafusion::arrow::array::{Float32Array, StringArray, UInt32Array};
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::logical_expr::{col, lit};
+    use datafusion::prelude::{SessionContext, random};
+    use std::ops::Range;
+
+    /// `name` and `kind` are raw-identical fixed fields, `pos` a UInt32 with a wide type,
+    /// `score` a float, `tag` a column of a second decode group.
+    struct TestDecoder;
+
+    struct NoFields;
+
+    impl FieldDecoder for NoFields {
+        fn append(&mut self, _raw: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<Vec<ArrayRef>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl StagedDecoder for TestDecoder {
+        type Fields = NoFields;
+        fn raw_field_count(&self) -> usize {
+            5
+        }
+        fn raw_field(&self, column: usize) -> usize {
+            column
+        }
+        fn group(&self, column: usize) -> u8 {
+            u8::from(column == 4)
+        }
+        fn raw_identical(&self, column: usize) -> bool {
+            column < 2
+        }
+        fn wide_type(&self, column: usize) -> Option<DataType> {
+            (column == 2).then_some(DataType::UInt64)
+        }
+        fn tokenize(&self, _record: &[u8], _fields: &mut [Range<usize>]) -> Result<bool> {
+            Ok(true)
+        }
+        fn field_decoder(&self, _raw_field: usize, _columns: &[usize], _lenient: bool) -> NoFields {
+            NoFields
+        }
+    }
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("kind", DataType::Utf8, false),
+            Field::new("pos", DataType::UInt32, false),
+            Field::new("score", DataType::Float32, true),
+            Field::new("tag", DataType::Utf8, true),
+        ]))
+    }
+
+    fn compile(filters: &[Expr], answered: &[usize]) -> Option<ScanFilter> {
+        let ctx = SessionContext::new();
+        ScanFilter::try_new(&ctx.state(), filters, &schema(), answered, &TestDecoder).unwrap()
+    }
+
+    #[test]
+    fn classifies_what_datafusion_can_compile() {
+        let schema = schema();
+        let classify = |filter: Expr| classify_filters(&[&filter], &schema)[0].clone();
+        let inexact = TableProviderFilterPushDown::Inexact;
+        let unsupported = TableProviderFilterPushDown::Unsupported;
+
+        assert_eq!(classify(col("name").eq(lit("a"))), inexact);
+        assert_eq!(classify(col("pos").gt(lit(5i64))), inexact);
+        assert_eq!(classify(col("score").is_null()), inexact);
+        assert_eq!(classify(col("tag").like(lit("a%"))), inexact);
+        assert_eq!(
+            classify(col("name").eq(lit("a")).or(col("pos").lt(lit(3u32)))),
+            inexact
+        );
+        // A qualified column is the table's own column.
+        assert_eq!(
+            classify(Expr::Column(datafusion::common::Column::new(Some("t"), "name")).eq(lit("a"))),
+            inexact
+        );
+        // Unknown column, no column, volatile, never `Exact`.
+        assert_eq!(classify(col("absent").eq(lit("a"))), unsupported);
+        assert_eq!(classify(lit(true)), unsupported);
+        assert_eq!(
+            classify(col("score").gt(random())),
+            unsupported,
+            "volatile predicates stay with DataFusion"
+        );
+    }
+
+    #[test]
+    fn splits_conjuncts_by_decode_group_and_skips_answered_filters() {
+        let filters = vec![
+            col("name").eq(lit("a")).and(col("tag").eq(lit("x"))),
+            col("pos").gt(lit(5u32)),
+            col("kind").eq(lit("gene")).or(col("tag").is_null()),
+        ];
+        let filter = compile(&filters, &[]).unwrap();
+        assert_eq!(filter.stages().len(), 2);
+        assert_eq!(filter.stages()[0].columns, vec![0, 2]);
+        // The OR reads a column of each group, so it waits for the later group.
+        assert_eq!(filter.stages()[1].columns, vec![1, 4]);
+        assert_eq!(filter.predicate_count(), 4);
+        assert_eq!(
+            filter.columns().into_iter().collect::<Vec<_>>(),
+            [0, 1, 2, 4]
+        );
+        assert_eq!(filter.decode_set(&[3, 0]), vec![0, 1, 2, 3, 4]);
+
+        let filter = compile(&filters, &[0, 2]).unwrap();
+        assert_eq!(filter.stages().len(), 1);
+        assert_eq!(filter.stages()[0].columns, vec![2]);
+        assert!(compile(&filters, &[0, 1, 2]).is_none());
+        assert!(compile(&[col("score").gt(random())], &[]).is_none());
+    }
+
+    #[test]
+    fn raw_equalities_are_only_string_equalities_on_declared_columns() {
+        let filter = compile(
+            &[
+                col("name").eq(lit("a")),
+                lit("gene").eq(col("kind")),
+                col("kind").not_eq(lit("exon")),
+                col("tag").eq(lit("x")),
+                col("pos").eq(lit(5u32)),
+                col("name").eq(lit("b")).or(col("name").eq(lit("c"))),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            filter.raw_equalities(),
+            &[(0, b"a".to_vec()), (1, b"gene".to_vec())]
+        );
+    }
+
+    #[test]
+    fn keep_uses_datafusion_semantics() {
+        let filter = compile(
+            &[
+                col("score").gt(lit(1.0f32)),
+                col("name").in_list(vec![lit("a"), lit("b"), lit("c"), lit("d")], false),
+            ],
+            &[],
+        )
+        .unwrap();
+        let stage = &filter.stages()[0];
+        assert_eq!(stage.columns, vec![0, 3]);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&stage.schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "z", "c", "d"])),
+                Arc::new(Float32Array::from(vec![
+                    Some(2.0),
+                    None,
+                    Some(5.0),
+                    Some(f32::NAN),
+                    Some(0.5),
+                ])),
+            ],
+        )
+        .unwrap();
+        let mask = filter.keep(0, &batch).unwrap();
+        // NULL rejects; NaN is the largest float in DataFusion's total order.
+        assert_eq!(
+            mask,
+            BooleanArray::from(vec![true, false, false, true, false])
+        );
+    }
+
+    #[test]
+    fn keep_wide_decides_on_the_real_value() {
+        let filter = compile(
+            &[col("pos").lt_eq(lit(2000u32)), col("name").eq(lit("a"))],
+            &[],
+        )
+        .unwrap();
+        let stage = &filter.stages()[0];
+        // The value of row 1 does not fit UInt32: the batch holds NULL for it.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&stage.schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a"])),
+                Arc::new(UInt32Array::from(vec![Some(7), None])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            filter.keep(0, &batch).unwrap(),
+            BooleanArray::from(vec![true, false])
+        );
+        let wide = [(2, ScalarValue::UInt64(Some(5_000_000_000)))];
+        assert!(!filter.keep_wide(0, &batch, 1, &wide).unwrap());
+
+        // `pos >= 2000` keeps the row although the NULL stand-in evaluates to NULL.
+        let filter = compile(&[col("pos").gt_eq(lit(2000u32))], &[]).unwrap();
+        let stage = &filter.stages()[0];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&stage.schema),
+            vec![Arc::new(UInt32Array::from(vec![Some(7), None]))],
+        )
+        .unwrap();
+        assert_eq!(
+            filter.keep(0, &batch).unwrap(),
+            BooleanArray::from(vec![false, false])
+        );
+        assert!(filter.keep_wide(0, &batch, 1, &wide).unwrap());
+        // A row whose value fits is decided the same way through the wide form.
+        assert!(!filter.keep_wide(0, &batch, 0, &[]).unwrap());
+    }
+}
