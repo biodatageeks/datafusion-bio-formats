@@ -22,6 +22,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GFF/GTF indexed reads: a chromosome that is not in the index, `start >= 0`,
   an empty range such as `end <= 0`, or a bound beyond what the index can
   address now give the matching rows (possibly none) instead of an error.
+- GFF/GTF indexed reads: a feature on the last base a tabix index can hold
+  (2^29) is no longer skipped.
+- GFF/GTF: an index without chromosome names (a CSI may omit them) is treated
+  as unusable and the file is read sequentially; a chromosome filter on such a
+  file returned no rows. GFF also reads sequentially when its index cannot be
+  opened.
+- GFF: a `.csi` index is read as CSI. It was read as tabix, failed, and every
+  query scanned the whole file. Region sizes are estimated from the CSI too,
+  so a single large chromosome is split across partitions.
+- GFF indexed reads: a `start` or `end` beyond the UInt32 column range
+  (reachable through a CSI) is an error instead of being emitted as 0.
+- GFF/GTF: pushed `score` filters leave NaN and signed-zero scores, and NaN
+  literals, to DataFusion, whose total float order differs from plain float
+  comparison; such rows were dropped in the scan.
+- GFF/GTF indexed reads: when a region is split across partitions, each part
+  keeps the bounds of the query, so a bounded query no longer reads (or fails
+  on) the rest of the chromosome.
 
 ### Changed
 
