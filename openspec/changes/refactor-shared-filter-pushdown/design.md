@@ -14,6 +14,41 @@ code, on the raw record, before the values are converted for output.
 | Sub-region ownership | inline `start` checks in each indexed reader; missing in CRAM | per crate |
 | Conformance test | GFF and GTF only (since #282) | 2 |
 
+### Parsing flow: today and proposed
+
+```mermaid
+flowchart TB
+  subgraph NOW["Today: decided per record, in each format crate"]
+    direction TB
+    A1["Read record"] --> A2["Split and parse fixed fields"]
+    A2 --> A3{"Hand-written evaluator on RAW values<br/>own rules for =, IN, NULL, floats<br/>own attribute lookup"}
+    A3 -- reject --> A4["Row skipped"]
+    A3 -- keep --> A5["Convert to OUTPUT values<br/>coordinate shift, decoding, joined keys<br/>parse attributes"]
+    A5 --> A6["Append all columns to builders"]
+    A6 --> A7["RecordBatch"]
+  end
+  subgraph NEW["Proposed: decided per batch, in core"]
+    direction TB
+    B1["Read record"] --> B2["StagedDecoder.push<br/>cheap columns, already as OUTPUT values"]
+    B2 --> B3["Cheap RecordBatch"]
+    B3 --> B4{"ScanFilter.keep_early<br/>DataFusion expressions<br/>on the emitted arrays"}
+    B4 -- "keep mask" --> B5["StagedDecoder.rest<br/>expensive columns, kept rows only"]
+    B5 --> B6["ScanFilter.finish<br/>remaining predicates, projection"]
+    B6 --> B7["RecordBatch"]
+  end
+  A7 --> F1["DataFusion FilterExec re-check"]
+  B7 --> F2["DataFusion FilterExec re-check"]
+```
+
+- **Today** the decision (A3) and the emitted value (A5) are computed by different code
+  from the raw record. Every difference between them, such as a coordinate shift applied
+  in A5 but not in A3, drops rows before DataFusion can see them.
+- **Proposed** the decision (B4, B6) reads the arrays that are emitted, with DataFusion's
+  own expression code, so there is nothing to keep in agreement.
+- **Work done for a rejected row:** today A1 to A3; proposed B1 to B4, that is, its cheap
+  columns are built before it is dropped. Expensive columns are skipped for rejected rows
+  in both. This difference is the unmeasured cost discussed under Risks.
+
 ## Goals / Non-Goals
 
 - Goals: a pushed filter cannot disagree with emitted values; one implementation of each
