@@ -32,7 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query scanned the whole file. Region sizes are estimated from the CSI too,
   so a single large chromosome is split across partitions.
 - GFF indexed reads: a `start` or `end` beyond the UInt32 column range
-  (reachable through a CSI) is an error instead of being emitted as 0.
+  (reachable through a CSI) is an error instead of being emitted as 0. The error
+  is raised only for a record the query can return: an overlapping record
+  that the region does not own, or that a pushed `end` comparison rejects, is
+  skipped.
 - GFF/GTF: pushed `score` filters leave NaN and signed-zero scores, and NaN
   literals, to DataFusion, whose total float order differs from plain float
   comparison; such rows were dropped in the scan.

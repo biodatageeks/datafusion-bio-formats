@@ -460,3 +460,42 @@ async fn coordinate_beyond_u32_is_an_error_on_indexed_gff() {
         .expect_err("a coordinate past u32::MAX must not be emitted");
     assert!(error.to_string().contains("out of range"), "{error}");
 }
+
+#[tokio::test]
+async fn out_of_range_end_fails_only_queries_that_can_return_it() -> Result<()> {
+    // chr1:1-4294967300 (ID=long) overlaps chr1:1000-1001 (ID=short); the long feature's
+    // end does not fit the UInt32 column. The provider is registered on its own, because
+    // reading the whole table fails on the long feature.
+    let path = "tests/fixtures/overlap_beyond_u32_csi.gff3.gz";
+    for target_partitions in [1, 4] {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(target_partitions),
+        );
+        let provider = GffTableProvider::new(
+            path.to_string(),
+            Some(vec!["ID".to_string()]),
+            Some(Default::default()),
+            false,
+        )?;
+        ctx.register_table("gff", Arc::new(provider))?;
+        let query = |predicate: &str| {
+            format!(r#"SELECT "ID" FROM gff WHERE chrom = 'chr1' AND {predicate}"#)
+        };
+        for predicate in ["start = 1000", r#""end" = 1001"#, r#""end" <= 2000"#] {
+            let batches = ctx.sql(&query(predicate)).await?.collect().await?;
+            let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+            assert_eq!(rows, 1, "{predicate} at {target_partitions} partitions");
+        }
+        // A query that can return the long feature still reports the overflow.
+        for predicate in ["start = 1", r#""end" >= 2000"#] {
+            let error = ctx
+                .sql(&query(predicate))
+                .await?
+                .collect()
+                .await
+                .expect_err(predicate);
+            assert!(error.to_string().contains("out of range"), "{error}");
+        }
+    }
+    Ok(())
+}

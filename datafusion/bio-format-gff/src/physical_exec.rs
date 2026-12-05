@@ -1397,6 +1397,19 @@ async fn get_indexed_gff_stream(
                     continue;
                 }
                 let start_1based = coordinate(fields[3], "start")?;
+                // An end past the column range fails the query only if the record could be
+                // returned: one that a pushed `end` comparison rejects is skipped. Sub-region
+                // bounds play no part here, since a matching feature may span a split.
+                if let Ok(file_end) = fields[4].parse::<u64>()
+                    && file_end > u64::from(u32::MAX)
+                    && crate::filter_utils::raw_coordinate_rejected(
+                        &residual_filters,
+                        "end",
+                        file_end,
+                    )
+                {
+                    continue;
+                }
                 let end_1based = coordinate(fields[4], "end")?;
 
                 // Skip records outside the sub-region bounds (TBI/CSI bins may return

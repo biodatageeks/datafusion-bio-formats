@@ -294,6 +294,55 @@ fn evaluate_string_comparison(
     }
 }
 
+/// Returns true when a pushed comparison on `column` rejects the raw file value `value`.
+///
+/// For a coordinate that does not fit its UInt32 column: the record evaluator never sees
+/// such a value, yet a record the pushed filters reject must be skipped instead of
+/// failing the query. Only comparisons with an integer literal are understood; anything
+/// else does not reject.
+pub fn raw_coordinate_rejected(
+    filters: &[datafusion::logical_expr::Expr],
+    column: &str,
+    value: u64,
+) -> bool {
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::{Expr, Operator};
+
+    fn rejects(filter: &Expr, column: &str, value: u64) -> bool {
+        let Expr::BinaryExpr(binary) = filter else {
+            return false;
+        };
+        if binary.op == Operator::And {
+            return rejects(&binary.left, column, value) || rejects(&binary.right, column, value);
+        }
+        let (Expr::Column(name), Expr::Literal(literal, _)) =
+            (binary.left.as_ref(), binary.right.as_ref())
+        else {
+            return false;
+        };
+        if name.name != column {
+            return false;
+        }
+        let bound = match literal {
+            ScalarValue::UInt32(Some(bound)) => u64::from(*bound),
+            ScalarValue::UInt64(Some(bound)) => *bound,
+            ScalarValue::Int32(Some(bound)) if *bound >= 0 => *bound as u64,
+            ScalarValue::Int64(Some(bound)) if *bound >= 0 => *bound as u64,
+            _ => return false,
+        };
+        match binary.op {
+            Operator::Eq => value != bound,
+            Operator::Lt => value >= bound,
+            Operator::LtEq => value > bound,
+            Operator::Gt => value <= bound,
+            Operator::GtEq => value < bound,
+            _ => false,
+        }
+    }
+
+    filters.iter().any(|filter| rejects(filter, column, value))
+}
+
 fn evaluate_numeric_comparison(
     record_value: f64,
     literal: &ScalarValue,
