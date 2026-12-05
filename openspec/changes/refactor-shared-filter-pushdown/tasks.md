@@ -1,5 +1,5 @@
-## 1. Test kit first
-- [ ] 1.1 Create `datafusion-bio-format-testkit` (dev-only) from the harness in `bio-format-gff/tests/pushdown_differential_test.rs`
+## 1. Conformance harness first
+- [ ] 1.1 Add a `test-utils` feature to `bio-format-core` with a `pushdown_conformance` module built from the harness in `bio-format-gff/tests/pushdown_differential_test.rs`; format crates enable the feature under `[dev-dependencies]` only
 - [ ] 1.2 Point the GFF and GTF differential tests at it; results unchanged
 - [ ] 1.3 Add differential tests for pairs, VCF, BCF, BAM, CRAM, BigBed; record the failures as the baseline (expected: #283, #285, #286, #288, #290)
 

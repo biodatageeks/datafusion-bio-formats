@@ -96,9 +96,14 @@ benchmark shows a need. Rule: it may only say "certainly rejected"; unknown colu
 literal type, NaN, or a value it cannot convert means "keep". The conformance test runs
 with the prefilter on and off.
 
-### 5. Conformance test kit
+### 5. Conformance harness in core, behind a feature
 
-`datafusion-bio-format-testkit::assert_pushdown_matches_post_scan(provider_factory, fixtures)`
+The harness is a module of `bio-format-core` compiled only with the `test-utils` feature.
+Core already depends on `datafusion`, so no new crate is needed; a separate dev crate was
+considered and rejected because it would add a crate to version and release for one module.
+The cost is that the feature is visible to users of core; it is documented as unstable.
+
+`bio_format_core::pushdown_conformance::assert_pushdown_matches_post_scan(provider_factory, fixtures)`
 generates predicates from the emitted values of each column (comparisons, `BETWEEN`, `IN`
 of four or more, negations, per-chromosome combinations), runs each against the provider
 and against a materialized copy, at one and several partitions, and for `Exact` providers
@@ -106,9 +111,20 @@ checks both directions. A split scan is also compared row for row with a one-par
 
 ## Risks / Trade-offs
 
-- **Cost of decoding dropped rows.** Unmeasured. Gate: on the GENCODE benchmarks in
-  `tasks.md` section 3 a migrated format may not be more than 5% slower than today on any
-  query; otherwise it keeps a prefilter (decision 4) or gets a finer stage split.
+- **Cost of decoding dropped rows. Not measured yet.** Today a rejected record costs a
+  line split and a comparison; no Arrow value is built for it. In this design every record
+  first gets its cheap columns appended to the builders, then the batch is filtered, then
+  the expensive columns are decoded for the survivors. The extra work is therefore the
+  cheap columns of rejected rows plus one batch filter. Example: `type = 'gene'` keeps a
+  small fraction of a GENCODE annotation; the other lines now have eight fixed values built
+  and thrown away, while their attributes, which dominate parse time, are still never
+  parsed. Whether that costs 1% or 30% is unknown until it is benchmarked.
+  - *Gate.* Before a format is migrated, the queries of `tasks.md` section 3 are timed on
+    the old and the new reader. If the new one is more than 5% slower on any of them, the
+    format is not migrated as is. The 5% figure is a proposal, not a measurement.
+  - *Fallback.* Such a format keeps a raw prefilter (decision 4): the cheap per-record
+    check runs first and may only reject a row it is certain about. Results still come from
+    `ScanFilter`, so a mistake in the prefilter's "keep" direction costs time, not rows.
 - **Memory.** Stage two needs the pending records of one batch; bounded by batch size.
 - **Different errors.** Malformed values now fail where they are decoded for output, not
   where a filter happened to read them. Covered by the conformance fixtures.
@@ -117,14 +133,27 @@ checks both directions. A split scan is also compared row for row with a one-par
 
 ## Migration Plan
 
-Test kit first, so every later step is checked against the current behaviour. Then the core
+Conformance harness first, so every later step is checked against the current behaviour. Then the core
 module, then one PR per format in the order of `tasks.md` section 4; each PR deletes the
 code it replaces and must leave the conformance test with no differences. A format can be
 reverted alone, because old and new code do not share state.
 
 ## Open Questions
 
-- Should `start`/`end` become `UInt64`? CSI can index positions past `u32::MAX`; #282 makes
-  them an error.
-- Is 5% the right performance budget, and on which machines is it measured?
-- Should VCF sample (FORMAT) columns be a third decode stage?
+- **`UInt64` for `start`/`end`?** The columns are `UInt32` (largest value 4,294,967,295).
+  A tabix index stops at 2^29, but a CSI can index far beyond `u32::MAX`, so a valid file
+  can hold a coordinate the schema cannot. Since #282 that is an error. Widening the columns
+  removes the error but changes a column type for every user (`polars-bio` included) and
+  doubles the size of two columns. Options: keep `UInt32` and the error; widen everywhere;
+  widen only when the index says it is needed (two schemas for one format). No dataset
+  that needs it has been reported, so the default is to keep `UInt32`.
+- **The performance budget.** Is 5% the right threshold, on which queries, and on which
+  machine? Hosted CI runners are too noisy for a 5% decision; the numbers have to come from
+  a fixed machine or from the benchmark framework (`add-benchmark-framework`).
+- **A third decode stage for VCF sample columns?** VCF has three cost classes: the fixed
+  columns (cheap), INFO (moderate) and the per-sample FORMAT columns (very expensive, they
+  grow with the number of samples). With two stages, a predicate on an INFO field such as
+  `AF > 0.01` is evaluated only after INFO and all sample columns are decoded together, so
+  genotypes are decoded for rows that are then dropped. A third stage (fixed, then INFO,
+  then samples) avoids that. The question is whether `StagedDecoder` takes an ordered list
+  of stages from the start or stays at two until VCF is migrated.

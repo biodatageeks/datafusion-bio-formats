@@ -34,8 +34,9 @@ caught. The defect class has to be removed by construction.
     loading by format (TBI, CSI, BAI, CRAI), balanced splitting, and one definition of which
     sub-region owns a record. Positions stay `u64` until the final column conversion.
   - `classify_filters`: one implementation of `supports_filters_pushdown`.
-- **New dev crate `datafusion-bio-format-testkit`** with the differential harness from #282,
-  run by every provider that pushes filters.
+- **New `test-utils` feature in `bio-format-core`** holding the differential harness from
+  #282 as a module. Format crates enable it only as a dev-dependency, and every provider
+  that pushes filters runs it. No new crate is added.
 - **BREAKING (internal API):** the per-format evaluators (`gff::filter_utils`,
   `gtf::filter_utils`, `pairs::filter_utils`), the six `build_noodles_region` copies and the
   per-format index-size estimators are removed. `core::record_filter` stays only as an
@@ -46,7 +47,7 @@ caught. The defect class has to be removed by construction.
 
 - Affected specs: new capability `filter-pushdown`.
 - Affected code: `bio-format-core` (new module), `bio-format-gff`, `-gtf`, `-pairs`, `-vcf`
-  (text and BCF), `-bam`, `-cram`, `-bbi`, `-ensembl-cache`; new `bio-format-testkit`.
+  (text and BCF), `-bam`, `-cram`, `-bbi`, `-ensembl-cache`.
 - Downstream: `polars-bio` needs no API change; it gains correct results on the queries in
   the issues above.
 - Risk: evaluating on the batch decodes rows that are then dropped. `StagedDecoder` is the
