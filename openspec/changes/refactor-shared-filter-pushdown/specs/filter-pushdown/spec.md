@@ -30,7 +30,7 @@ Arrow values the scan emits, and SHALL NOT contain their own predicate evaluatio
 
 #### Scenario: Narrow query over wide records
 - **WHEN** a filtered query selects two fixed columns from a file whose records are tens of kilobytes each
-- **THEN** the scan holds at most the byte budget of undecoded record data per partition, plus one record, and emits batches of the session's `batch_size`
+- **THEN** the scan holds, per partition, only the parts of at most `batch_size` records that the filters or the projection can still need, and emits batches of the session's `batch_size`
 
 #### Scenario: Scan without a filter to evaluate
 - **WHEN** no filter is pushed, or every pushed filter is answered by the index

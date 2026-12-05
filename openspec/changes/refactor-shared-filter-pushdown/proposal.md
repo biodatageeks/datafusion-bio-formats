@@ -31,8 +31,8 @@ caught. The defect class has to be removed by construction.
     A scan decodes only the columns its filters read (one decode group at a time, in the order the format declares), filters, and then
     decodes the rest of the projection for the surviving rows. No column is built for all
     rows unless a filter reads it. Records are held undecoded only while a filter is
-    pending, only the parts still needed, and within a byte budget; output batches keep
-    DataFusion's `batch_size`.
+    pending, and only the parts still needed. Rounds and output batches use DataFusion's
+    `batch_size`; no new limit is introduced.
   - `IndexedScan`: region derivation, clamping to the index, chromosome validation, index
     loading by format (TBI, CSI, BAI, CRAI), balanced splitting, and one definition of which
     sub-region owns a record. Positions stay `u64` until the final column conversion.
