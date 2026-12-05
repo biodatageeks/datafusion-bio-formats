@@ -28,13 +28,15 @@ caught. The defect class has to be removed by construction.
     and evaluated on the Arrow batch the scan is about to emit. The filter sees the emitted
     values and uses DataFusion's semantics, so the two cannot disagree.
   - `StagedDecoder`: a small per-format trait that decodes named columns for chosen rows.
-    A scan decodes only the columns its filters read (cheap ones first), filters, and then
+    A scan decodes only the columns its filters read (one decode group at a time, in the order the format declares), filters, and then
     decodes the rest of the projection for the surviving rows. No column is built for all
     rows unless a filter reads it.
   - `IndexedScan`: region derivation, clamping to the index, chromosome validation, index
     loading by format (TBI, CSI, BAI, CRAI), balanced splitting, and one definition of which
     sub-region owns a record. Positions stay `u64` until the final column conversion.
   - `classify_filters`: one implementation of `supports_filters_pushdown`.
+  - Predicates that an index query and the ownership check already guarantee (`chrom`,
+    `start` bounds) are reported by the planner and not evaluated again in the scan.
 - **New `test-utils` feature in `bio-format-core`** holding the differential harness from
   #282 as a module. Format crates enable it only as a dev-dependency, and every provider
   that pushes filters runs it. No new crate is added.

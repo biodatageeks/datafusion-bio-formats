@@ -5,14 +5,15 @@
 
 ## 2. Core module
 - [ ] 2.1 `pushdown::ScanFilter` (compile, early/late evaluation, decode set = projection plus filter columns)
-- [ ] 2.2 `pushdown::StagedDecoder` trait and the batch driver
-- [ ] 2.3 `pushdown::IndexedScan` (index loading by format, clamp, chromosome check, split, ownership, `u64` positions)
+- [ ] 2.2 `pushdown::StagedDecoder` trait (decode groups) and the batch driver (group order, early exit, columns decoded once)
+- [ ] 2.3 `pushdown::IndexedScan` (index loading by format, clamp, chromosome check, split, ownership, `u64` positions); reports the filters the regions and the ownership check already answer
 - [ ] 2.4 `pushdown::classify_filters`
 - [ ] 2.5 Unit tests for each; `IndexedScan` reuses the cases fixed in #282
 
 ## 3. Benchmark gate
 - [ ] 3.1 Benchmark GFF and GTF on GENCODE: full scan, `chrom` plus range, `type = 'gene'`, attribute equality; local, BGZF and indexed
 - [ ] 3.2 Decide per format whether a raw prefilter is kept (rule in `design.md`)
+- [ ] 3.3 Per format, time decoding each group on a fixture and confirm the declared group order
 
 ## 4. Migrate formats, one PR each
 - [ ] 4.1 GFF and GTF; delete both `filter_utils` evaluators and region helpers

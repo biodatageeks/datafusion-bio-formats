@@ -30,8 +30,8 @@ flowchart TB
   subgraph NEW["Proposed: decided per batch, in core"]
     direction TB
     B1["Read record"] --> B2["StagedDecoder.push<br/>record kept, nothing decoded"]
-    B2 --> B3["Decode only the columns the filters read<br/>cheapest first, as OUTPUT values"]
-    B3 --> B4{"ScanFilter.keep_early<br/>DataFusion expressions<br/>on the emitted arrays"}
+    B2 --> B3["Decode only the columns the filters read<br/>one decode group at a time, as OUTPUT values"]
+    B3 --> B4{"ScanFilter.keep<br/>DataFusion expressions<br/>on the emitted arrays"}
     B4 -- "keep mask" --> B5["Decode the rest of the projection<br/>kept rows only"]
     B5 --> B6["ScanFilter.finish<br/>remaining predicates, projection"]
     B6 --> B7["RecordBatch"]
@@ -65,12 +65,13 @@ flowchart TB
 pub struct ScanFilter { /* compiled physical expressions, split by stage */ }
 
 impl ScanFilter {
-    /// `scan_schema` is the full table schema; `cheap` names the columns of stage one.
-    pub fn try_new(filters: &[Expr], scan_schema: &SchemaRef, cheap: &[&str]) -> Result<Self>;
+    /// `scan_schema` is the full table schema; `answered` lists the filters an indexed
+    /// scan already guarantees (decision 3), which are not evaluated again.
+    pub fn try_new(filters: &[Expr], scan_schema: &SchemaRef, answered: &[usize]) -> Result<Self>;
     /// Columns the scan must decode: the projection plus every column a filter reads.
     pub fn decode_set(&self, projection: Option<&[usize]>) -> Vec<usize>;
     /// Rows that survive the predicates of one stage, given the columns that stage reads.
-    pub fn keep_early(&self, cheap: &RecordBatch) -> Result<BooleanArray>;
+    pub fn keep(&self, group: u8, decoded: &RecordBatch) -> Result<BooleanArray>;
     /// Applies the remaining predicates and the final projection.
     pub fn finish(&self, batch: RecordBatch) -> Result<RecordBatch>;
 }
@@ -84,20 +85,32 @@ predicate that cannot be compiled is not pushed. Alternatives considered:
 - *Move GFF/GTF onto `core::record_filter`.* Removes two copies but keeps a hand-written
   evaluator on raw values, which is where #285 (pairs, already on the core path) comes from.
 
-### 2. Only what is needed is decoded, in stages
+### 2. Only what is needed is decoded, one decode group at a time
 
 A scan needs two things decoded: the columns its filters read, to decide, and the projected
 columns of the rows that survive. Nothing else is built, and no column is built for all
 rows unless a filter reads it.
 
-```rust
-pub enum DecodeCost { Cheap, Expensive }
+The unit of ordering is a **decode group**: the columns that come out of the same pass over
+a record. The cost of a single tag, INFO field or attribute cannot be known in advance (it
+depends on its position in the record, on how many other fields there are and on the size
+of its value), but the cost of the pass is predictable, and once the pass is made each
+further field of the group costs little. So the format declares groups and their order;
+nothing is estimated per column.
 
+| Format | Group 0 | Group 1 | Group 2 |
+|---|---|---|---|
+| GFF/GTF | fixed fields | attributes | |
+| VCF/BCF | fixed fields | INFO | per-sample FORMAT |
+| BAM/CRAM | fixed fields | tags; sequence and qualities | |
+
+```rust
 pub trait StagedDecoder {
     /// Whatever the format keeps per record to decode it later (a line, a record).
     type Pending;
-    /// Relative cost of decoding a column; used only to order the filter stages.
-    fn cost(&self, column: usize) -> DecodeCost;
+    /// The decode group of a column; groups are tried in ascending order.
+    /// The default puts every column in one group, which is always correct.
+    fn group(&self, _column: usize) -> u8 { 0 }
     /// Keeps one record for the current batch without decoding it.
     fn push(&mut self, record: Self::Pending) -> Result<()>;
     /// Decodes the given columns, in output representation, for the kept rows of the
@@ -109,21 +122,29 @@ pub trait StagedDecoder {
 The core driver, per batch:
 
 1. `push` every record. Nothing is decoded yet.
-2. No filters: `decode` the projection once. This is the work done today.
-3. With filters: `decode` the columns read by predicates on cheap columns and filter; then
-   `decode` the columns read by the remaining predicates for the kept rows and filter again.
+2. No filters left to evaluate: `decode` the projection once. This is the work done today.
+3. Otherwise, for each group in order that a remaining predicate reads: `decode` that
+   group's filter columns for the rows still kept, evaluate every predicate whose columns
+   are now all decoded, and drop the rows it rejects.
 4. `decode` the rest of the projection for the surviving rows.
 
 Example, `SELECT gene_name FROM gff WHERE type = 'gene'`: `type` is decoded for every row,
-`gene_name` only for genes, and the other seven fixed columns never. "Cheap" and "expensive"
-are a cost label chosen per format (a BAM sequence is a fixed field but expensive); they
-order the stages and nothing else. The "value of column X" is still produced in exactly one
-place per format, and the filter reads that value.
+`gene_name` only for genes, and the other seven fixed columns never. The "value of column X"
+is still produced in exactly one place per format, and the filter reads that value.
+
+Deliberately left out:
+
+- **No order inside a group.** All filter columns of a group are decoded together.
+- **No guess between groups of similar cost.** BAM tags and sequence/qualities share a
+  group until a measurement says otherwise.
+- **No selectivity estimate.** The order is fixed per format. The one case where
+  selectivity is known without measuring is handled in decision 3 (predicates the index
+  already answers). Run-time reordering is an open question.
 
 #### Worked example
 
-`SELECT name, start FROM t WHERE gene = 'X' AND sequence = 'YYY'`, where the format labels
-`gene` cheap and `sequence` expensive. Per batch:
+`SELECT name, start FROM t WHERE gene = 'X' AND sequence = 'YYY'`, where `gene` is in the format's
+first decode group and `sequence` in a later one. Per batch:
 
 1. Hold all records of the batch undecoded.
 2. Decode `gene` for every record; drop the rows where it is not `'X'`.
@@ -137,8 +158,8 @@ Rules the driver follows:
 - **Early exit.** If step 2 keeps no row, steps 3 and 4 are skipped for that batch.
 - **Only `AND` is split.** `gene = 'X' OR sequence = 'YYY'` cannot be decided from `gene`
   alone, so both columns are decoded for every row and filtered in one step.
-- **The cost labels give the order.** `gene` runs first because it is cheap. Two cheap
-  columns are decoded together in one step.
+- **The groups give the order.** `gene` runs first because its group comes first. Filter
+  columns of the same group are decoded together in one step.
 
 ### 3. One indexed-scan planner
 
@@ -160,6 +181,33 @@ empty ranges yield no region, an index without chromosome names is reported as u
 splits keep the query bounds, and `owns` is checked on the `u64` file position before any
 narrowing. CRAI needs its own adapter (it is not a binning index) behind the same
 `ScanRegion` type.
+
+#### Predicates the index already answers
+
+On an indexed scan the predicates that produced the index query are the least selective
+ones left: the index returns only the requested chromosome and range, and the ownership
+check enforces the `start` bounds on the raw position, so `chrom = 'chr1' AND start >= 1000`
+is true for practically every record that reaches the filter. Decoding `chrom` and `start`
+for every row to confirm it, and doing so first because they are fixed fields, would be the
+worst order.
+
+```rust
+pub struct IndexedScanPlan {
+    pub partitions: Vec<Vec<ScanRegion>>, // as returned by `plan_indexed_scan`
+    pub answered: Vec<usize>,             // filters the regions and the ownership check guarantee
+}
+```
+
+- The planner reports the filters it can prove from the regions and the ownership check;
+  `ScanFilter` skips them, and their columns are decoded only if they are selected.
+- Only proven predicates are reported. An index returns records that *overlap* a region, so
+  an upper bound on `end` is not implied and stays in the scan filter.
+- Without an index nothing is answered: the same predicates are cheap and often the most
+  selective, and group 0 evaluates them first.
+- Safe under `Inexact` pushdown: DataFusion re-checks every predicate above the scan, so a
+  skipped predicate can let extra rows through but can never drop one. Under `Exact`
+  pushdown that re-check is gone and "answered" would have to be a strict proof, which is
+  one more reason `Exact` is a separate decision (task 5.1).
 
 ### 4. Raw prefilter: optional and never trusted
 
@@ -221,10 +269,9 @@ reverted alone, because old and new code do not share state.
 - **The performance budget.** Is 5% the right threshold, on which queries, and on which
   machine? Hosted CI runners are too noisy for a 5% decision; the numbers have to come from
   a fixed machine or from the benchmark framework (`add-benchmark-framework`).
-- **A third decode stage for VCF sample columns?** VCF has three cost classes: the fixed
-  columns (cheap), INFO (moderate) and the per-sample FORMAT columns (very expensive, they
-  grow with the number of samples). With two stages, a predicate on an INFO field such as
-  `AF > 0.01` is evaluated only after INFO and all sample columns are decoded together, so
-  genotypes are decoded for rows that are then dropped. A third stage (fixed, then INFO,
-  then samples) avoids that. The question is whether `StagedDecoder` takes an ordered list
-  of stages from the start or stays at two until VCF is migrated.
+- **Order of groups of similar cost.** BAM tags and sequence/qualities share a group in
+  this design. Whether one should come first is a question for the benchmark in task 3.3.
+- **Run-time reordering.** A fixed group order ignores how many rows each step removes.
+  The driver could time each step and count removed rows over the first batches, then
+  reorder the groups. Left out until a benchmark shows the fixed order losing on real
+  queries.

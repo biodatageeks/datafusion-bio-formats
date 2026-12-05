@@ -28,6 +28,14 @@ Arrow values the scan emits, and SHALL NOT contain their own predicate evaluatio
 - **WHEN** a query filters on a fixed column and selects an attribute column
 - **THEN** attributes are decoded only for the rows the fixed-column predicate keeps
 
+#### Scenario: Predicate answered by the index
+- **WHEN** an indexed scan is planned from `chrom = 'chr1' AND start >= 1000` and the query also filters on `type`
+- **THEN** the scan evaluates only the `type` predicate, and the result equals the one from the materialized table
+
+#### Scenario: Several fields of one decode group
+- **WHEN** a query filters on two INFO fields of a VCF
+- **THEN** both are decoded in one pass over the record and no per-sample column is decoded for a rejected row
+
 ### Requirement: One shared indexed-scan planner
 Providers that read through a TBI, CSI, BAI or CRAI index SHALL obtain their index queries
 and sub-region ownership from `bio-format-core::pushdown`.
