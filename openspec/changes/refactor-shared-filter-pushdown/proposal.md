@@ -27,12 +27,14 @@ caught. The defect class has to be removed by construction.
   - `ScanFilter`: pushed `Expr`s compiled once per scan to DataFusion physical expressions
     and evaluated on the Arrow batch the scan is about to emit. The filter sees the emitted
     values and uses DataFusion's semantics, so the two cannot disagree.
-  - `StagedDecoder`: a small per-format trait that decodes named columns for chosen rows.
-    A scan decodes only the columns its filters read (one decode group at a time, in the order the format declares), filters, and then
-    decodes the rest of the projection for the surviving rows. No column is built for all
-    rows unless a filter reads it. Records are held undecoded only while a filter is
-    pending, and only the parts still needed. Rounds and output batches use DataFusion's
-    `batch_size`; no new limit is introduced.
+  - `StagedDecoder`: a small per-format trait with two jobs: split a record into its fields,
+    and convert one column. The core driver tokenizes a round of records into columns of
+    raw bytes (one buffer and one offsets array per needed field, as the Arrow CSV reader
+    does), decodes only the columns the filters read, one decode group at a time, narrows
+    a row selection, and decodes the rest of the projection for the selected rows. No
+    column is built for all rows unless a filter reads it, fields a query does not use are
+    never stored, and scans without a filter to evaluate decode directly as today. Rounds
+    and output batches use DataFusion's `batch_size`; no new limit is introduced.
   - `IndexedScan`: region derivation, clamping to the index, chromosome validation, index
     loading by format (TBI, CSI, BAI, CRAI), balanced splitting, and one definition of which
     sub-region owns a record. Positions stay `u64` until the final column conversion.

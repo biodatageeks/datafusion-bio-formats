@@ -1,3 +1,8 @@
+## 0. Prototype and measure before building
+- [ ] 0.1 Prototype the columnar tokenizer and round driver for GFF only, outside core
+- [ ] 0.2 Compare with the current reader on a GENCODE file, time and peak memory: no filter, `type = 'gene'`, attribute equality, `chrom` plus range on an indexed file
+- [ ] 0.3 Decide from the numbers: proceed as designed, adjust the design, or stop; set the performance budget used in section 3
+
 ## 1. Conformance harness first
 - [ ] 1.1 Add a `test-utils` feature to `bio-format-core` with a `pushdown_conformance` module built from the harness in `bio-format-gff/tests/pushdown_differential_test.rs`; format crates enable the feature under `[dev-dependencies]` only
 - [ ] 1.2 Point the GFF and GTF differential tests at it; results unchanged
@@ -5,7 +10,7 @@
 
 ## 2. Core module
 - [ ] 2.1 `pushdown::ScanFilter` (compile, early/late evaluation, decode set = projection plus filter columns)
-- [ ] 2.2 `pushdown::StagedDecoder` trait (decode groups) and the batch driver (group order, early exit, columns decoded once, rounds of `batch_size` rows, no holding when no filter is evaluated)
+- [ ] 2.2 `pushdown::RawRound` and the `StagedDecoder` trait (`tokenize`, `decode`, decode groups), and the round driver (group order, row selection without compaction, early exit, columns decoded once, rounds of `batch_size` rows, no round when no filter is evaluated)
 - [ ] 2.3 `pushdown::IndexedScan` (index loading by format, clamp, chromosome check, split, ownership, `u64` positions); reports the filters the regions and the ownership check already answer
 - [ ] 2.4 `pushdown::classify_filters`
 - [ ] 2.5 Unit tests for each; `IndexedScan` reuses the cases fixed in #282
