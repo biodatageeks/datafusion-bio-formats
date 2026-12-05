@@ -51,7 +51,10 @@ flowchart TB
   decision 3). Without an index, B0 does not exist and every pushed filter is evaluated.
 - **Work done for a rejected row:** today A1 to A3; proposed B1 to B4, that is, the
   columns the filters read are built as arrays before it is dropped. No other column is
-  decoded for a rejected row. This difference is the unmeasured cost discussed under Risks.
+  decoded for a rejected row. This difference was measured on a GFF prototype; see
+  "Prototype measurements".
+- **Not in the diagram:** the raw prefilter of decision 4 sits between B1 and B2 and rejects
+  a record before it enters the round.
 
 ## Goals / Non-Goals
 
@@ -109,6 +112,9 @@ pub trait StagedDecoder {
     /// The decode group of a column; groups are tried in ascending order.
     /// The default puts every column in one group, which is always correct.
     fn group(&self, _column: usize) -> u8 { 0 }
+    /// Whether the emitted value of a column is its raw field unchanged, so that an
+    /// equality on it can be decided on raw bytes (decision 4). The default is always correct.
+    fn raw_identical(&self, _column: usize) -> bool { false }
     /// Splits one record into its fields and appends the needed ones to the round.
     /// `needed` is fixed per scan: the fields the filters or the projection use.
     fn tokenize(&mut self, record: &[u8], needed: &[usize], round: &mut RawRound) -> Result<()>;
@@ -136,13 +142,20 @@ declares groups and their order and nothing is estimated per column.
 The core driver:
 
 - **No filter to evaluate** (none pushed, or all answered by the index, decision 3): each
-  record is decoded straight into the output builders, as today. No round is kept.
+  record is decoded straight into the output builders, as today. No round is kept. (Keeping
+  a round anyway changed the time by -8% to +4% in the prototype, so this case exists to
+  hold nothing in memory, not for speed.)
 - **Otherwise**, in rounds:
   1. `tokenize` records until the round has `batch_size` rows. Nothing is decoded yet.
   2. Start with every row selected. For each group in order that a remaining predicate
      reads: `decode` that group's filter columns for the selected rows, evaluate every
      predicate whose columns are now all decoded, and shrink the selection. The round
      buffer is never compacted or copied; later steps simply visit fewer rows.
+     **A nested field is walked once:** when the group's columns come out of one raw field
+     (attributes, INFO, tags) and the projection needs other columns of that field, they
+     are decoded in the same pass, for the rows selected so far, and compacted afterwards.
+     Walking the field a second time for the survivors was measured 38% slower than not
+     pushing the filter at all when most rows survive (see "Prototype measurements").
   3. `decode` the rest of the projection for the selected rows, directly into output
      builders that persist across rounds. Filter columns that are also selected are taken
      from the arrays already built.
@@ -194,10 +207,9 @@ column X" is still produced in exactly one place per format, and the filter read
 - **No order inside a group, no guess between groups of similar cost, no selectivity
   estimate.** BAM tags and sequence/qualities share a group until measured. The one case
   where selectivity is known without measuring is decision 3.
-- **Performance is unmeasured.** Expected: no change without a filter, likely faster for
-  selective filters on plain fields, about the same when most rows pass or when a nested
-  field dominates. Decompression and I/O usually dominate a scan, so the total moves little
-  either way. Task group 0 measures it on a prototype before anything else is built.
+- **Performance is measured for GFF only.** See "Prototype measurements". Formats whose
+  records are binary or decoded inside a library (BAM, CRAM, BCF) may behave differently
+  and are measured when they are migrated (task group 3).
 
 #### Worked example
 
@@ -219,6 +231,9 @@ Rules the driver follows:
   alone, so both columns are decoded for every row and filtered in one step.
 - **The groups give the order.** `gene` runs first because its group comes first. Filter
   columns of the same group are decoded together in one step.
+- **One pass per nested field.** If `name` were an attribute and the filter were on another
+  attribute, both would be decoded in one pass over the attributes field (step 2 of the
+  driver), not `name` later for the survivors.
 
 ### 3. One indexed-scan planner
 
@@ -263,17 +278,34 @@ pub struct IndexedScanPlan {
   an upper bound on `end` is not implied and stays in the scan filter.
 - Without an index nothing is answered: the same predicates are cheap and often the most
   selective, and group 0 evaluates them first.
+- Measured gain in the GFF prototype: 0 to 5% on region queries. Small, because `chrom`
+  and `start` are cheap to decode in a text format; kept because it costs nothing.
 - Safe under `Inexact` pushdown: DataFusion re-checks every predicate above the scan, so a
   skipped predicate can let extra rows through but can never drop one. Under `Exact`
   pushdown that re-check is gone and "answered" would have to be a strict proof, which is
   one more reason `Exact` is a separate decision (task 5.1).
 
-### 4. Raw prefilter: optional and never trusted
+### 4. Raw prefilter: part of the driver, never trusted
 
-`core::record_filter` may stay as a fast path in front of stage one for a format where the
-benchmark shows a need. Rule: it may only say "certainly rejected"; unknown column, unknown
-literal type, NaN, or a value it cannot convert means "keep". The conformance test runs
-with the prefilter on and off.
+Before the prototype this was an optional fallback. It is now part of the driver, because it
+gave the largest gain measured on selective filters (0.60 to 0.74 of the staged time for
+`type = 'gene'` on plain input).
+
+- **What it does.** For a pushed conjunct `column = 'literal'` on a column whose emitted
+  value is the raw field unchanged, the driver compares the raw bytes while tokenizing. A
+  record that differs never enters the round.
+- **Which columns.** The format declares them (`fn raw_identical(&self, column) -> bool`,
+  default `false`). In the GFF prototype: `chrom`, `type`, `source`, `strand`. A column
+  that is shifted, decoded, joined or parsed is never declared.
+- **Rule.** It may only say "certainly rejected". Any other operator, an unknown literal
+  type or a column that is not declared means "keep", and `ScanFilter` still evaluates
+  every predicate on the rows that enter the round. A mistake in the "keep" direction
+  costs time, not rows.
+- **Checked.** The conformance test runs with the prefilter on and off and requires the
+  same rows.
+
+Whether the remaining code of `core::record_filter` implements this or is deleted is decided
+in task 2.2.
 
 ### 5. Conformance harness in core, behind a feature
 
@@ -288,24 +320,164 @@ of four or more, negations, per-chromosome combinations), runs each against the 
 and against a materialized copy, at one and several partitions, and for `Exact` providers
 checks both directions. A split scan is also compared row for row with a one-partition scan.
 
+## Prototype measurements (task group 0)
+
+A GFF-only prototype of decisions 1 to 4 (tokenizer, raw rounds, decode groups, `ScanFilter`
+on DataFusion physical expressions, index-answered predicates) was built outside core and
+compared with the current reader. The prototype and the raw results are not part of this
+change.
+
+- **Data:** GENCODE v50 annotation, 11,240,840 records, 4.76 GB as plain text; also as
+  BGZF, as gzip, and sorted with a tabix index.
+- **Setup:** one partition, `batch_size` 8192, release build, Apple M3 Max. Each query ran
+  once untimed and seven times timed, readers interleaved; the tables give medians. Peak
+  memory is the peak resident size of one process per query.
+- **Correctness:** every query returned the same rows from every reader and variant
+  (100 comparisons against the current reader).
+- **Attribute columns:** unless "nested" is stated, the table exposes three attributes as
+  columns (`ID`, `gene_name`, `gene_type`); `*` then means the eight fixed columns and
+  those three.
+
+### The design alone: same parser, pushdown off and on
+
+Both sides use the prototype's parser. "Off" reports every filter as unsupported: the scan
+decodes every row and DataFusion's `FilterExec` filters. "Staged" is the driver as first
+designed, without the prefilter and with a second pass over a nested field. Plain input.
+
+| Query | Rows kept | Off | Staged | Staged / off | Revised driver | Revised / off |
+|---|---:|---:|---:|---:|---:|---:|
+| `*` (nested attributes) `WHERE type = 'gene'` | 0.7% | 6.72 s | 1.58 s | 0.23 | 0.97 s | 0.15 |
+| `*` `WHERE type = 'gene'` | 0.7% | 4.15 s | 1.59 s | 0.38 | 0.97 s | 0.23 |
+| `ID, gene_name` `WHERE type = 'gene'` | 0.7% | 3.35 s | 1.52 s | 0.45 | 0.97 s | 0.29 |
+| `chrom, start, end` `WHERE type = 'gene'` | 0.7% | 1.49 s | 1.31 s | 0.88 | 0.97 s | 0.65 |
+| `*` `WHERE strand = '+'` | 50% | 4.37 s | 2.92 s | 0.67 | 2.61 s | 0.60 |
+| `chrom, start, end, gene_name` `WHERE gene_type = 'lncRNA'` | 8% | 3.33 s | 3.08 s | 0.92 | 3.23 s | 0.97 |
+| `chrom, start, end, gene_name` `WHERE gene_type = 'protein_coding'` | 91% | 3.29 s | 4.56 s | **1.38** | 3.44 s | 1.04 |
+| `*` `WHERE start > 0` | 100% | 4.04 s | 4.07 s | 1.01 | | |
+| `*` (nested attributes) `WHERE start > 0` | 100% | 6.36 s | 6.19 s | 0.97 | | |
+| `chrom, start, end` `WHERE start > 0` | 100% | 1.23 s | 1.25 s | 1.01 | | |
+
+"Revised driver" is the variant that applies to the query: the raw prefilter (decision 4)
+for the `type` and `strand` filters, one pass over the attributes field (decision 2) for
+the `gene_type` filters; neither applies to `start > 0`.
+
+On BGZF the same queries give the same picture (staged / off): 0.28 to 0.92 for
+`type = 'gene'`, 0.69 for `strand`, 0.92 and 1.35 for the two `gene_type` filters (0.96 and
+1.03 with one pass), 1.01 to 1.02 for `start > 0`.
+
+On the indexed file a filter that never reaches the scan cannot select index regions, so
+"off" is a full scan there:
+
+| Query (indexed file) | Rows out | Off | Staged | Regions only |
+|---|---:|---:|---:|---:|
+| `*` `WHERE chrom = 'chr1' AND start` between 1 and 2 Mb | 33,236 | 8.10 s | 34 ms | 34 ms |
+| the same `AND type = 'gene'` | 97 | 8.32 s | 29 ms | 36 ms |
+| `*` `WHERE chrom = 'chr1'` | 1.12 M | 8.25 s | 0.83 s | 0.83 s |
+| `chrom, start, end` `WHERE chrom = 'chr1' AND start >= 1 Mb` | 1.11 M | 5.65 s | 0.56 s | 0.56 s |
+
+"Regions only" uses the index to pick regions but evaluates no predicate in the scan. It
+equals "staged" when the index answers every predicate, and is 24% slower when a `type`
+filter is left for `FilterExec`.
+
+- **Selective filter, expensive projection: large gain.** A fixed-column filter that keeps
+  0.7% of the rows makes the scan 2.2 to 4.3 times faster when attributes are selected,
+  and 3.4 to 7 times faster with the prefilter.
+- **Selective filter, cheap projection: small gain.** With only coordinates selected there
+  is little decoding left to avoid: 12% staged, 35% with the prefilter.
+- **Filter on a nested field that keeps most rows: a loss as first designed.** Decoding the
+  filter attribute for every row and the selected attribute for the survivors walks the
+  attributes field twice, and at 91% kept almost every row pays for both walks: 38% slower
+  than no pushdown. One pass brings that to 4% slower. At 8% kept, one pass is 5 to 7%
+  slower than two but still faster than no pushdown, so it is the safer rule and
+  decision 2 now uses it.
+- **No gain is possible** from a nested-field filter that keeps most rows; the best result
+  is a small loss. See "Predicates that keep most rows" under Open Questions.
+
+### Other variants
+
+| Variant | Effect on time |
+|---|---|
+| Keep a round although no filter is evaluated | -8% to +4% on unfiltered scans |
+| Evaluate the predicates the index answered anyway (decision 3 off) | 0 to +5% on region queries |
+| Raw prefilter on `type = 'gene'` | 0.60 to 0.74 of staged (plain), 0.68 to 0.79 (BGZF) |
+| Raw prefilter on `strand = '+'` (50% kept) | 0.89 to 0.97 of staged |
+
+### Current reader and prototype
+
+This comparison mostly measures the parser, not the design: the prototype is as much faster
+without any filter.
+
+| Query (plain input) | Rows out | Current | Prototype (staged) | Ratio |
+|---|---:|---:|---:|---:|
+| `count(*)` | 1 | 6.17 s | 0.86 s | 0.14 |
+| `*` (nested attributes) | 11.2 M | 24.96 s | 6.40 s | 0.26 |
+| `*` | 11.2 M | 18.08 s | 4.00 s | 0.22 |
+| `chrom, start, end, type` | 11.2 M | 7.27 s | 1.35 s | 0.19 |
+| `*` `WHERE type = 'gene'` | 78,733 | 6.06 s | 1.51 s | 0.25 |
+| `chrom, start, end, gene_name` `WHERE gene_type = 'protein_coding'` | 10.2 M | 19.57 s | 4.82 s | 0.25 |
+| `*` `WHERE strand = '+'` | 5.7 M | 12.34 s | 2.84 s | 0.23 |
+
+- **Other inputs.** The ratio is 0.22 to 0.29 on BGZF, 0.26 to 0.31 on gzip, and 0.38 to
+  0.69 on the indexed file (region queries of 28 ms to 0.8 s in the prototype).
+- **Why.** In a profile of the current reader, 29 to 44% of the samples are in the
+  allocator, and 13% in hash maps when attribute columns are selected: each record is parsed into owned strings, the attributes
+  string is cloned for the filter check, each field is cloned again into a per-column
+  vector and once more when the batch is built, and attribute columns go through a
+  per-record hash map. The prototype slices fields out of the read buffer and appends them
+  to Arrow builders; its profile shows no allocator samples.
+- **With mimalloc** the current reader is 15 to 25% faster and the prototype is unchanged
+  (ratio 0.26 to 0.32), which agrees with the profile.
+- **This gain does not depend on this change.** The current GFF reader could get most of it
+  by borrowing fields and writing to builders directly. `StagedDecoder` has that shape, so
+  a migrated format gets it as a side effect. Whether other readers have the same
+  per-record allocations has not been checked.
+- **Indexed input gains less** (about 2 times, not 4). The prototype reads index query
+  results through the existing indexed reader, which returns one owned line per record;
+  this is the likely cause and was not profiled. `IndexedScan` (decision 3) should hand out
+  borrowed lines.
+
+### Memory
+
+Peak resident size, current reader against the staged prototype, system allocator:
+
+- **Most queries:** both between 30 and 75 MiB; the prototype is from 11 MiB lower to
+  18 MiB higher. The largest increase is `*` `WHERE strand = '+'` on BGZF (56 to 74 MiB).
+- **Against the same parser with pushdown off,** staged pushdown is lower on selective
+  queries, because fewer rows are built (`*` `WHERE type = 'gene'`: 71 to 46 MiB, and 230
+  to 51 MiB with nested attributes), and within 5 MiB otherwise.
+- **Nested attributes, unfiltered:** 195 MiB current, 228 MiB prototype. With mimalloc
+  the same query peaks at 38 and 41 MiB, so most of this is memory the system allocator
+  keeps, not live data.
+- **The round itself** never allocated more than 4.9 MB in any query.
+
+### Limits of these measurements
+
+- One format, one file, one machine, one partition. Text formats with a long nested last
+  field (GTF, VCF) are likely to behave alike; binary formats are not covered.
+- During the first run of the current-reader comparison the machine slept twice (the timer
+  does not advance during sleep) and another process used one core while the indexed
+  queries ran. The indexed figures are the least reliable.
+- The profiles are one sampling window per query.
+
 ## Risks / Trade-offs
 
-- **Cost of decoding dropped rows. Not measured yet.** Today a rejected record costs a
+- **Cost of decoding dropped rows. Measured for GFF.** Today a rejected record costs a
   line split and a comparison; no Arrow value is built for it. In this design the columns
   a filter reads are built as arrays for every record of the batch, the batch is filtered,
-  and every other column is decoded for the survivors only. The extra work is therefore
-  the filter columns of rejected rows plus one batch filter. Example: `type = 'gene'` keeps
-  a small fraction of a GENCODE annotation; for the other lines one string (`type`) is
-  built and thrown away, and nothing else is decoded. Whether that costs 1% or 30% is unknown until it is benchmarked.
+  and every other column is decoded for the survivors only. On the prototype this is a
+  gain wherever the filter removes rows, and a loss of up to 4% (38% before the one-pass
+  rule) when a filter on a nested field keeps most of them.
   - *Gate.* Before a format is migrated, the queries of `tasks.md` section 3 are timed on
-    the old and the new reader. If the new one is more than 5% slower on any of them, the
-    format is not migrated as is. The 5% figure is a proposal, not a measurement.
-  - *Fallback.* Such a format keeps a raw prefilter (decision 4): the cheap per-record
-    check runs first and may only reject a row it is certain about. Results still come from
-    `ScanFilter`, so a mistake in the prefilter's "keep" direction costs time, not rows.
+    the new reader with pushdown on and off, and on the old reader. If pushdown on is more
+    than 5% slower than pushdown off on any of them, or the new reader is slower than the
+    old one, the format is not migrated as is. Comparing only with the old reader would
+    hide such a loss behind the parser gain. The 5% figure is still a proposal.
+  - *Prefilter.* The raw prefilter (decision 4) is now part of the driver. It may only
+    reject a row it is certain about; results still come from `ScanFilter`.
 - **Memory.** A round of raw fields is held until its filters have run, which today's
   readers never do: about one more copy of the columns a query uses (decision 2). Zero for
-  scans that evaluate no filter. Unmeasured; checked by tasks 0.2 and 3.4.
+  scans that evaluate no filter. Measured for GFF: at most 18 MiB more peak resident size
+  on a filtered query, and less on some. Wide records are still unmeasured (task 3.4).
 - **Different errors.** Malformed values now fail where they are decoded for output, not
   where a filter happened to read them. Covered by the conformance fixtures.
 - **`Exact` is tempting.** It is not part of this change; task 5.1 decides it per format
@@ -329,10 +501,20 @@ reverted alone, because old and new code do not share state.
   that needs it has been reported, so the default is to keep `UInt32`.
 - **The performance budget.** Is 5% the right threshold, on which queries, and on which
   machine? Hosted CI runners are too noisy for a 5% decision; the numbers have to come from
-  a fixed machine or from the benchmark framework (`add-benchmark-framework`).
+  a fixed machine or from the benchmark framework (`add-benchmark-framework`). The
+  prototype settled one part: the baseline has to be the same reader with pushdown off.
+  Against the old reader every filtered query looked 3 to 5 times faster, including the
+  one that pushdown made 38% slower.
 - **Order of groups of similar cost.** BAM tags and sequence/qualities share a group in
   this design. Whether one should come first is a question for the benchmark in task 3.3.
-- **Run-time reordering.** A fixed group order ignores how many rows each step removes.
-  The driver could time each step and count removed rows over the first batches, then
-  reorder the groups. Left out until a benchmark shows the fixed order losing on real
-  queries.
+- **Predicates that keep most rows.** Evaluating a filter in the scan cannot pay off when
+  it removes almost nothing. Measured: from 3% faster to 2% slower for `start > 0` (keeps every row)
+  and 2 to 4% slower for an attribute filter that keeps 91%, both inside the proposed budget
+  with the one-pass rule. The driver could count the rows each predicate removes over the
+  first rounds and stop evaluating one that removes too few; `Inexact` pushdown allows it,
+  because DataFusion re-checks every predicate. Not prototyped. The same counters could
+  reorder the groups. Left out unless a format misses the budget without it.
+- **Fix the current GFF reader first?** Most of the measured gain over the current reader
+  comes from the parser and could be shipped as a small separate change before any of
+  this. It would be replaced when GFF is migrated (task 4.1), so it is only worth doing if
+  the migration is far off.

@@ -44,6 +44,14 @@ Arrow values the scan emits, and SHALL NOT contain their own predicate evaluatio
 - **WHEN** a query filters on two INFO fields of a VCF
 - **THEN** both are decoded in one pass over the record and no per-sample column is decoded for a rejected row
 
+#### Scenario: Filter and projection in one nested field
+- **WHEN** a query filters on one GFF attribute and selects another
+- **THEN** the attributes field of a row is parsed once, not once for the filter and again for the projection
+
+#### Scenario: Equality on a column emitted unchanged
+- **WHEN** a query filters with `type = 'gene'` and the format declares that `type` is emitted as its raw field
+- **THEN** a record with another type may be rejected before it is held, and the result equals the one obtained with that check disabled
+
 ### Requirement: One shared indexed-scan planner
 Providers that read through a TBI, CSI, BAI or CRAI index SHALL obtain their index queries
 and sub-region ownership from `bio-format-core::pushdown`.

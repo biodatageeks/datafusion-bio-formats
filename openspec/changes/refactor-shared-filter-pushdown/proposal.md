@@ -33,7 +33,10 @@ caught. The defect class has to be removed by construction.
     does), decodes only the columns the filters read, one decode group at a time, narrows
     a row selection, and decodes the rest of the projection for the selected rows. No
     column is built for all rows unless a filter reads it, fields a query does not use are
-    never stored, and scans without a filter to evaluate decode directly as today. Rounds
+    never stored, and scans without a filter to evaluate decode directly as today. A
+    nested field (attributes, INFO, tags) is walked once per row, and an equality on a
+    column whose emitted value is the raw field is first checked on raw bytes, so a
+    record that fails it is never held. Rounds
     and output batches use DataFusion's `batch_size`; no new limit is introduced.
   - `IndexedScan`: region derivation, clamping to the index, chromosome validation, index
     loading by format (TBI, CSI, BAI, CRAI), balanced splitting, and one definition of which
@@ -46,8 +49,8 @@ caught. The defect class has to be removed by construction.
   that pushes filters runs it. No new crate is added.
 - **BREAKING (internal API):** the per-format evaluators (`gff::filter_utils`,
   `gtf::filter_utils`, `pairs::filter_utils`), the six `build_noodles_region` copies and the
-  per-format index-size estimators are removed. `core::record_filter` stays only as an
-  optional, pass-through-by-default prefilter where a benchmark shows it is needed.
+  per-format index-size estimators are removed. `core::record_filter` is reduced to the raw
+  prefilter of `design.md` decision 4, or deleted if the driver implements it directly.
 - No change to SQL results except where a current result is wrong.
 
 ## Impact
@@ -58,6 +61,13 @@ caught. The defect class has to be removed by construction.
 - Downstream: `polars-bio` needs no API change; it gains correct results on the queries in
   the issues above.
 - Risk: evaluating on the batch decodes rows that are then dropped. `StagedDecoder` is the
-  mitigation; the cost is unmeasured and is gated by a benchmark (see `design.md`).
+  mitigation. Measured on a GFF prototype against the same parser with pushdown off: up
+  to 7 times faster when a fixed-column filter removes most rows, about the same for a
+  filter on an attribute, and at most 4% slower when a filter keeps nearly all rows.
+  Other formats are gated by a benchmark (see `design.md`).
+- Measured side effect: the prototype reads GFF 3 to 7 times faster than the current
+  reader on sequential input (about 2 times on indexed input), with or without a filter,
+  because it does not allocate per record. That gain comes from the parser, not from
+  this design.
 - Out of scope: widening `start`/`end` beyond `UInt32`, one rule for repeated attribute
   keys across GFF and GTF, and attributes on remote GFF reads. Each needs its own decision.
