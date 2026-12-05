@@ -11,21 +11,16 @@ edition.workspace = true
 [dependencies]
 datafusion.workspace = true
 tokio.workspace = true
-async-stream.workspace = true
 datafusion-bio-format-core = { path = "../bio-format-core" }
-futures.workspace = true
-futures-util.workspace = true
 async-trait.workspace = true
 flate2.workspace = true
 noodles-bgzf.workspace = true
-noodles-tabix = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
-noodles-core = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
-noodles-csi = { git = "https://github.com/biodatageeks/noodles.git", rev = "42a3c0165617b7b8f9f5c5905287968eef92e31e" }
 opendal.workspace = true
 tokio-util.workspace = true
 bytes.workspace = true
 async-compression.workspace = true
 log.workspace = true
+memchr = "2"
 
 [dev-dependencies]
 datafusion-bio-format-core = { path = "../bio-format-core", features = ["test-utils"] }
