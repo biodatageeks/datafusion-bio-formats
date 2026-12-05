@@ -37,8 +37,8 @@ fn gff(
     }
 }
 
-fn configure(provider: GffTableProvider, _setup: &ScanSetup) -> Arc<dyn TableProvider> {
-    Arc::new(provider)
+fn configure(provider: GffTableProvider, setup: &ScanSetup) -> Arc<dyn TableProvider> {
+    Arc::new(provider.with_raw_prefilter(setup.raw_prefilter))
 }
 
 /// Runs the generated predicates on one file in both coordinate systems.

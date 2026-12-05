@@ -140,15 +140,26 @@ async fn test_supports_filters_pushdown_unsupported() -> Result<(), Box<dyn std:
 
     let table = GffTableProvider::new(file_path, None, Some(object_storage_options), true)?;
 
-    // Test unsupported filter (function call)
-    let filter_expr = Expr::IsNull(Box::new(col("chrom")));
-    let filters = vec![&filter_expr];
+    // A filter the scan cannot evaluate stays with DataFusion: a volatile one, one on a
+    // column the table does not have, one that reads no column.
+    let volatile = col("score").gt(datafusion::prelude::random());
+    let unknown_column = col("no_such_column").eq(lit("x"));
+    let no_column = lit(true);
+    // Everything DataFusion can compile on the table's columns is evaluated in the scan.
+    let is_null = Expr::IsNull(Box::new(col("chrom")));
+    let filters = vec![&volatile, &unknown_column, &no_column, &is_null];
 
     let pushdown_result = table.supports_filters_pushdown(&filters)?;
-    assert_eq!(pushdown_result.len(), 1);
+    assert_eq!(pushdown_result.len(), 4);
+    for unsupported in &pushdown_result[..3] {
+        assert!(matches!(
+            unsupported,
+            TableProviderFilterPushDown::Unsupported
+        ));
+    }
     assert!(matches!(
-        pushdown_result[0],
-        TableProviderFilterPushDown::Unsupported
+        pushdown_result[3],
+        TableProviderFilterPushDown::Inexact
     ));
 
     Ok(())
