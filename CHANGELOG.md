@@ -76,8 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scan emits, so a pushed filter returns exactly the rows a filter after the scan
   returns. Only the columns a query uses are decoded, and lines are no longer copied
   into a `String` per record. On GENCODE v50 (11.2 million records) `SELECT count(*)`
-  on a GFF takes 0.8 s instead of 6.0 s, `SELECT *` with three attribute columns 3.4 s
-  instead of 17 s, `WHERE type = 'gene'` 0.8 s instead of 5.9 s, and one chromosome of
+  on a GFF takes 0.7 s instead of 6.0 s, `SELECT *` with three attribute columns 3.4 s
+  instead of 17 s, `WHERE type = 'gene'` 0.7 s instead of 5.9 s, and one chromosome of
   an indexed file 0.44 s instead of 2.0 s.
 - GFF and GTF: `supports_filters_pushdown` now reports `Inexact` for every filter that
   DataFusion can compile on the table's columns (including `IS NULL`, `OR`, `LIKE`,
