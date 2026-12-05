@@ -78,6 +78,9 @@ pub mod object_storage;
 pub mod partition_balancer;
 /// Shared filter pushdown: scan filter, staged decoding, indexed scan planning
 pub mod pushdown;
+/// Conformance harness for filter pushdown (test support for the format crates)
+#[cfg(feature = "test-utils")]
+pub mod pushdown_conformance;
 /// Byte-range coalescing and partition assignment
 pub mod range_planning;
 /// Shared record-level filter evaluation for all formats

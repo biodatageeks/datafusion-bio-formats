@@ -1611,6 +1611,7 @@ dependencies = [
  "noodles-tabix",
  "opendal",
  "percent-encoding",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

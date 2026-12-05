@@ -32,5 +32,10 @@ async-stream.workspace = true
 flate2.workspace = true
 memchr = "2"
 
+[features]
+# Test support for the format crates (the pushdown conformance harness). Enable it
+# under `[dev-dependencies]` only.
+test-utils = []
+
 [dev-dependencies]
 tempfile = "3.10.1"
