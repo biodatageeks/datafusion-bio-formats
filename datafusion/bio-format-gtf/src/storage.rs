@@ -324,6 +324,7 @@ pub struct IndexedGtfReader {
         Box<dyn noodles_csi::BinningIndex + Send + Sync>,
     >,
     contig_names: Vec<String>,
+    max_position: u64,
 }
 
 impl IndexedGtfReader {
@@ -340,6 +341,8 @@ impl IndexedGtfReader {
                 Box::new(noodles_tabix::fs::read(index_path)?)
             };
 
+        let max_position =
+            (1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()))) - 1;
         let contig_names = index
             .header()
             .map(|h| {
@@ -356,12 +359,18 @@ impl IndexedGtfReader {
         Ok(Self {
             reader,
             contig_names,
+            max_position,
         })
     }
 
     /// Returns the contig names from the tabix index header.
     pub fn contig_names(&self) -> &[String] {
         &self.contig_names
+    }
+
+    /// Returns the largest 1-based position the index can address.
+    pub fn max_position(&self) -> u64 {
+        self.max_position
     }
 
     /// Query records overlapping a genomic region.

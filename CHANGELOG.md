@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- GFF: a pushed filter on `start` now uses the output coordinate system, so
+  0-based reads no longer lose rows at the boundary (#279).
+- GFF: every percent escape in an attribute value is decoded once, identically
+  in the nested column, the flattened columns and pushed filters (#280).
+- GFF: pushed filters on `phase` (#281) and `score IN (...)` use the record
+  field instead of looking for an attribute of that name, which returned no
+  rows.
+- GFF/GTF: a pushed filter on an attribute whose key is repeated in a record
+  compares against the value that is emitted (GFF: the last one; GTF: the
+  values joined with commas) instead of the first occurrence.
+- GFF/GTF indexed reads: a chromosome that is not in the index, `start >= 0`,
+  an empty range such as `end <= 0`, or a bound beyond what the index can
+  address now give the matching rows (possibly none) instead of an error.
+
 ### Changed
 
 - Local FASTQ files read as one partition are decoded synchronously, by the

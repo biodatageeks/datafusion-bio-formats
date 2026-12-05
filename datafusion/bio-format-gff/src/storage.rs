@@ -1085,6 +1085,7 @@ pub fn estimate_sizes_from_tbi(
 pub struct IndexedGffReader {
     reader: noodles_csi::io::IndexedReader<noodles_bgzf::io::Reader<File>, noodles_tabix::Index>,
     contig_names: Vec<String>,
+    max_position: u64,
 }
 
 impl IndexedGffReader {
@@ -1106,6 +1107,8 @@ impl IndexedGffReader {
                     .collect()
             })
             .unwrap_or_default();
+        let max_position =
+            (1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()))) - 1;
 
         let reader = noodles_tabix::io::indexed_reader::Builder::default()
             .set_index(index)
@@ -1115,12 +1118,18 @@ impl IndexedGffReader {
         Ok(Self {
             reader,
             contig_names,
+            max_position,
         })
     }
 
     /// Returns the contig names from the tabix index header.
     pub fn contig_names(&self) -> &[String] {
         &self.contig_names
+    }
+
+    /// Returns the largest 1-based position the index can address.
+    pub fn max_position(&self) -> u64 {
+        self.max_position
     }
 
     /// Query records overlapping a genomic region.

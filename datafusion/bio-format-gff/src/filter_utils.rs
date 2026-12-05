@@ -247,6 +247,10 @@ fn evaluate_in_list_filter<T: GffRecordTrait>(
             "end" => values.contains(&record.end().to_string()),
             "type" => values.contains(&record.ty()),
             "source" => values.contains(&record.source()),
+            "score" => match record.score() {
+                Some(score) => values.contains(&score.to_string()),
+                None => return false, // null matches neither IN nor NOT IN
+            },
             "strand" => values.contains(&record.strand()),
             "phase" => match record.phase() {
                 Some(phase) => values.contains(&phase.to_string()),
@@ -355,7 +359,8 @@ fn extract_attribute_value(field_name: &str, attributes_str: &str) -> Option<Str
         return None;
     }
 
-    for pair in attributes_str.split(';') {
+    // A repeated key is emitted with its last value, so the filter reads the last one too.
+    for pair in attributes_str.rsplit(';') {
         if pair.is_empty() {
             continue;
         }

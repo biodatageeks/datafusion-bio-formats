@@ -343,12 +343,21 @@ pub fn extract_gtf_attribute_value(field_name: &str, attributes_str: &str) -> Op
         return None;
     }
 
+    // A repeated key (GENCODE `tag`) is emitted as its values joined with commas, so the
+    // filter compares against the same joined value.
+    let mut joined: Option<String> = None;
     for pair in attributes_str.split(';') {
         if let Some((key, value)) = parse_gtf_pair(pair)
             && key == field_name
         {
-            return Some(value.to_string());
+            match &mut joined {
+                Some(existing) => {
+                    existing.push(',');
+                    existing.push_str(value);
+                }
+                None => joined = Some(value.to_string()),
+            }
         }
     }
-    None
+    joined
 }
