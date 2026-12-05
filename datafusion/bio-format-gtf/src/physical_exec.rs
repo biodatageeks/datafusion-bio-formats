@@ -762,14 +762,13 @@ async fn get_indexed_gtf_stream(
 
             // A chromosome the index does not list has no records, and neither does a
             // region the index cannot address: both are empty, not errors.
-            if !indexed_reader
-                .contig_names()
-                .iter()
-                .any(|name| name == &region.chrom)
-            {
+            if !indexed_reader.has_contig(&region.chrom) {
                 continue;
             }
-            let Some(region) = region.clamp_to_index(indexed_reader.max_position()) else {
+            // The query may cover more than the region; the bounds below stay the original
+            // ones, so each record is still kept by exactly one sub-region.
+            let Some(query_region) = region.clamp_to_index(indexed_reader.max_position())
+            else {
                 continue;
             };
 
@@ -777,7 +776,7 @@ async fn get_indexed_gtf_stream(
             let region_start_1based = region.start.map(bound);
             let region_end_1based = region.end.map(bound);
 
-            let noodles_region = build_noodles_region(&region)?;
+            let noodles_region = build_noodles_region(&query_region)?;
 
             let records = indexed_reader.query(&noodles_region).map_err(|e| {
                 DataFusionError::Execution(format!("GTF region query failed: {e}"))

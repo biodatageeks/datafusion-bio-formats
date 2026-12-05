@@ -22,23 +22,27 @@ pub struct GenomicRegion {
 }
 
 impl GenomicRegion {
-    /// Restricts the region to the positions an index can address (`1..=max_position`).
+    /// Turns the region into one an index query accepts, or `None` when it holds no record.
     ///
-    /// Returns `None` when no addressable position satisfies the bounds, so the caller can
-    /// skip the query instead of asking the index for an interval it rejects. A lower bound
-    /// of 0 is read as 1 and an upper bound at or past `max_position` is dropped; both keep
-    /// every record the original bounds allowed.
+    /// `max_position` is the largest bound the index accepts in a query. The result covers
+    /// every record of the original region and may cover more: a lower bound of 0 is read
+    /// as 1, an upper bound at or past `max_position` is dropped, and a lower bound one
+    /// past `max_position` (the last base of the last bin, which a file can still hold) is
+    /// moved back onto it. Callers keep the original bounds for filtering and for deciding
+    /// which sub-region owns a record.
     pub fn clamp_to_index(&self, max_position: u64) -> Option<GenomicRegion> {
         let start = self.start.map(|start| start.max(1));
-        if self.end == Some(0) || start.is_some_and(|start| start > max_position) {
+        if self.end == Some(0) || start.is_some_and(|start| start > max_position.saturating_add(1))
+        {
             return None;
         }
-        let end = self.end.filter(|&end| end < max_position);
-        if let (Some(start), Some(end)) = (start, end)
+        if let (Some(start), Some(end)) = (start, self.end)
             && start > end
         {
             return None;
         }
+        let start = start.map(|start| start.min(max_position));
+        let end = self.end.filter(|&end| end < max_position);
         Some(GenomicRegion {
             chrom: self.chrom.clone(),
             start,
@@ -406,7 +410,14 @@ mod tests {
         // No position satisfies these.
         assert_eq!(bounds(None, Some(0)), None);
         assert_eq!(bounds(Some(0), Some(0)), None);
-        assert_eq!(bounds(Some(max + 1), None), None);
+        // The base after `max_position` is still in the last bin: query from the bin's
+        // last accepted bound instead of skipping it.
+        assert_eq!(bounds(Some(max + 1), None), Some((Some(max), None)));
+        assert_eq!(
+            bounds(Some(max + 1), Some(max + 1)),
+            Some((Some(max), None))
+        );
+        assert_eq!(bounds(Some(max + 2), None), None);
         assert_eq!(bounds(Some(20), Some(10)), None);
     }
 

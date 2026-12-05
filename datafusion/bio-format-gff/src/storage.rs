@@ -1085,6 +1085,7 @@ pub fn estimate_sizes_from_tbi(
 pub struct IndexedGffReader {
     reader: noodles_csi::io::IndexedReader<noodles_bgzf::io::Reader<File>, noodles_tabix::Index>,
     contig_names: Vec<String>,
+    contig_lookup: std::collections::HashSet<String>,
     max_position: u64,
 }
 
@@ -1098,7 +1099,7 @@ impl IndexedGffReader {
         let index = noodles_tabix::fs::read(index_path)?;
 
         // Extract contig names from the index header
-        let contig_names = index
+        let contig_names: Vec<String> = index
             .header()
             .map(|h| {
                 h.reference_sequence_names()
@@ -1110,6 +1111,15 @@ impl IndexedGffReader {
         let max_position =
             (1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()))) - 1;
 
+        // Without a contig dictionary (a CSI may omit it) a chromosome name cannot be
+        // resolved, so region queries are impossible: report the index as unusable and let
+        // the caller read the file sequentially.
+        if contig_names.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "GFF index has no reference sequence names",
+            ));
+        }
         let reader = noodles_tabix::io::indexed_reader::Builder::default()
             .set_index(index)
             .build_from_path(Path::new(file_path))
@@ -1117,6 +1127,7 @@ impl IndexedGffReader {
 
         Ok(Self {
             reader,
+            contig_lookup: contig_names.iter().cloned().collect(),
             contig_names,
             max_position,
         })
@@ -1127,7 +1138,12 @@ impl IndexedGffReader {
         &self.contig_names
     }
 
-    /// Returns the largest 1-based position the index can address.
+    /// Returns whether the index lists this chromosome.
+    pub fn has_contig(&self, name: &str) -> bool {
+        self.contig_lookup.contains(name)
+    }
+
+    /// Returns the largest position the index accepts as a query bound.
     pub fn max_position(&self) -> u64 {
         self.max_position
     }

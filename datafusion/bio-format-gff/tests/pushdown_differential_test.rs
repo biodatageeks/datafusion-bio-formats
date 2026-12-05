@@ -371,3 +371,23 @@ async fn sql_predicates_match_post_scan() -> Result<()> {
     report(predicates.len() * 4, found);
     Ok(())
 }
+
+#[tokio::test]
+async fn last_base_of_a_tabix_index_matches_post_scan() -> Result<()> {
+    // 2^29 is one past the largest bound a tabix query accepts, yet a file can hold it.
+    let (mut checked, mut found) = (0, Vec::new());
+    for zero_based in [false, true] {
+        let (count, differences) = check_file(
+            "tests/fixtures/last_base.gff3.gz",
+            &["ID"],
+            zero_based,
+            1,
+            usize::MAX,
+        )
+        .await?;
+        checked += count;
+        found.extend(differences);
+    }
+    report(checked, found);
+    Ok(())
+}

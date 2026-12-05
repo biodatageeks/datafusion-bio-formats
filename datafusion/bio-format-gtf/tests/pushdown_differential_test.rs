@@ -263,3 +263,15 @@ async fn small_file_pushdown_matches_post_scan() -> Result<()> {
 async fn multi_chrom_indexed_pushdown_matches_post_scan() -> Result<()> {
     check_all(MULTI_CHROM_INDEXED, &[1, 4], 6).await
 }
+
+#[tokio::test]
+async fn last_base_of_a_tabix_index_matches_post_scan() -> Result<()> {
+    // 2^29 is one past the largest bound a tabix query accepts, yet a file can hold it.
+    check_all("tests/last_base.gtf.gz", &[1], usize::MAX).await
+}
+
+#[tokio::test]
+async fn csi_without_contig_dictionary_matches_post_scan() -> Result<()> {
+    // The CSI holds the bins but no chromosome names, so the file is read sequentially.
+    check_all("tests/multi_chrom_no_dictionary.gtf.gz", &[1], 3).await
+}
