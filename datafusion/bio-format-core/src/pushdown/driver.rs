@@ -105,9 +105,8 @@ pub struct ScanSpec<D: StagedDecoder> {
     output_schema: SchemaRef,
     filter: Option<ScanFilter>,
     counters: Arc<ScanCounters>,
-    /// Per raw field: its slot in the round, when the scan uses the field.
-    slot_of_field: Vec<Option<usize>>,
-    slots: usize,
+    /// The raw fields the scan uses, ascending; a field's position is its round slot.
+    needed_fields: Vec<usize>,
     /// `(raw field, bytes)` pairs a record must match to enter the round.
     prefilter: Vec<(usize, Vec<u8>)>,
     stages: Vec<StagePlan>,
@@ -164,17 +163,13 @@ impl<D: StagedDecoder> ScanSpec<D> {
                 needed[decoder.raw_field(column)] = true;
             }
         }
-        let mut slots = 0usize;
-        let slot_of_field: Vec<Option<usize>> = needed
-            .iter()
-            .map(|&needed| {
-                needed.then(|| {
-                    slots += 1;
-                    slots - 1
-                })
-            })
-            .collect();
-        let slot = |raw_field: usize| slot_of_field[raw_field].unwrap_or(0);
+        let needed_fields: Vec<usize> = (0..needed.len()).filter(|&field| needed[field]).collect();
+        let slot = |raw_field: usize| {
+            needed_fields
+                .iter()
+                .position(|&field| field == raw_field)
+                .unwrap_or(0)
+        };
 
         // What each stage decodes. A raw field is walked once: the first stage that
         // reads a column of it also decodes every other column of that field the scan
@@ -281,8 +276,7 @@ impl<D: StagedDecoder> ScanSpec<D> {
             output_schema,
             filter,
             counters,
-            slot_of_field,
-            slots,
+            needed_fields,
             prefilter,
             stages,
             output_fields,
@@ -372,7 +366,7 @@ impl<D: StagedDecoder> RoundDriver<D> {
         Self {
             batch_size: batch_size.max(1),
             fields: vec![0..0; decoder.raw_field_count()],
-            round: RawRound::new(spec.slots),
+            round: RawRound::new(spec.needed_fields.len()),
             stage_decoders,
             output_decoders,
             pieces: vec![Vec::new(); spec.output.len()],
@@ -435,7 +429,7 @@ impl<D: StagedDecoder> RoundDriver<D> {
                         self.wide.push(WideRow { row, column, value });
                     }
                 }
-                self.round.push(record, &self.fields, &spec.slot_of_field)?;
+                self.round.push(record, &self.fields, &spec.needed_fields)?;
                 return Ok(self.round.rows() >= self.batch_size);
             }
             // No filter to evaluate: the record is emitted, so it must be representable;

@@ -8,15 +8,15 @@ use std::ops::Range;
 /// One round of records as columns of raw bytes.
 ///
 /// `data` holds the bytes of the needed raw fields in arrival order (row by row, and
-/// inside a row in raw-field order). `ends[slot][row]` is the end offset of that row's
-/// value of the needed field `slot`; a value starts where the previous needed field of
-/// the row ends, or where the previous row ends. The buffers are allocated once and
-/// cleared between rounds, and a round is never compacted: a filter only narrows the list
-/// of rows later steps visit.
+/// inside a row in raw-field order). `ends[row * slots + slot]` is the end offset of
+/// that row's value of the needed field `slot`; a value starts where the previous one
+/// ends. The buffers are allocated once and cleared between rounds, and a round is
+/// never compacted: a filter only narrows the list of rows later steps visit.
 #[derive(Debug, Default)]
 pub struct RawRound {
     data: Vec<u8>,
-    ends: Vec<Vec<u32>>,
+    ends: Vec<u32>,
+    slots: usize,
     rows: usize,
 }
 
@@ -25,7 +25,8 @@ impl RawRound {
     pub fn new(slots: usize) -> Self {
         Self {
             data: Vec::new(),
-            ends: vec![Vec::new(); slots],
+            ends: Vec::new(),
+            slots,
             rows: 0,
         }
     }
@@ -38,44 +39,33 @@ impl RawRound {
 
     /// Number of raw fields stored per record.
     pub fn slots(&self) -> usize {
-        self.ends.len()
+        self.slots
     }
 
     /// Drops every record and keeps the allocations.
     pub fn clear(&mut self) {
         self.data.clear();
-        for ends in &mut self.ends {
-            ends.clear();
-        }
+        self.ends.clear();
         self.rows = 0;
     }
 
     /// Bytes allocated by the round (raw data plus offsets).
     pub fn allocated_bytes(&self) -> usize {
-        self.data.capacity()
-            + self
-                .ends
-                .iter()
-                .map(|ends| ends.capacity() * std::mem::size_of::<u32>())
-                .sum::<usize>()
+        self.data.capacity() + self.ends.capacity() * std::mem::size_of::<u32>()
     }
 
-    /// Appends one record: for every needed raw field its bytes, in raw-field order.
+    /// Appends one record: the bytes of every needed raw field, in raw-field order.
     ///
-    /// `fields[f]` is the byte range of raw field `f` inside `record`, and
-    /// `slot_of_field[f]` its slot, or `None` when the scan does not use the field.
+    /// `fields[f]` is the byte range of raw field `f` inside `record`, and `needed`
+    /// lists the raw fields the scan uses, ascending; its position in the list is the
+    /// field's slot.
     #[inline]
-    pub fn push(
-        &mut self,
-        record: &[u8],
-        fields: &[Range<usize>],
-        slot_of_field: &[Option<usize>],
-    ) -> Result<()> {
-        for (range, slot) in fields.iter().zip(slot_of_field) {
-            if let Some(slot) = slot {
-                self.data.extend_from_slice(&record[range.start..range.end]);
-                self.ends[*slot].push(self.data.len() as u32);
-            }
+    pub fn push(&mut self, record: &[u8], fields: &[Range<usize>], needed: &[usize]) -> Result<()> {
+        debug_assert_eq!(needed.len(), self.slots);
+        for &field in needed {
+            let range = &fields[field];
+            self.data.extend_from_slice(&record[range.start..range.end]);
+            self.ends.push(self.data.len() as u32);
         }
         if self.data.len() > u32::MAX as usize {
             return Err(DataFusionError::Execution(
@@ -90,15 +80,13 @@ impl RawRound {
     /// The raw value of the needed field `slot` in `row`.
     #[inline(always)]
     pub fn field(&self, slot: usize, row: usize) -> &[u8] {
-        let end = self.ends[slot][row] as usize;
-        let start = if slot > 0 {
-            self.ends[slot - 1][row] as usize
-        } else if row > 0 {
-            self.ends[self.ends.len() - 1][row - 1] as usize
+        let index = row * self.slots + slot;
+        let start = if index > 0 {
+            self.ends[index - 1] as usize
         } else {
             0
         };
-        &self.data[start..end]
+        &self.data[start..self.ends[index] as usize]
     }
 }
 
@@ -261,7 +249,7 @@ mod tests {
 
     #[test]
     fn round_keeps_only_needed_fields() {
-        let slot_of_field = [None, Some(0), None, Some(1)];
+        let needed = [1, 3];
         let mut round = RawRound::new(2);
         for record in [&b"aa|gene|x|ID=a"[..], b"b|exon|yy|ID=bb"] {
             let mut fields = Vec::new();
@@ -270,7 +258,7 @@ mod tests {
                 fields.push(start..start + part.len());
                 start += part.len() + 1;
             }
-            round.push(record, &fields, &slot_of_field).unwrap();
+            round.push(record, &fields, &needed).unwrap();
         }
         assert_eq!(round.rows(), 2);
         assert_eq!(round.field(0, 0), b"gene");
