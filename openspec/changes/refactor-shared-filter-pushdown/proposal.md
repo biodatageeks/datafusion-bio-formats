@@ -27,9 +27,10 @@ caught. The defect class has to be removed by construction.
   - `ScanFilter`: pushed `Expr`s compiled once per scan to DataFusion physical expressions
     and evaluated on the Arrow batch the scan is about to emit. The filter sees the emitted
     values and uses DataFusion's semantics, so the two cannot disagree.
-  - `StagedDecoder`: a small per-format trait that splits decoding into cheap columns
-    (fixed fields) and expensive ones (GFF/GTF attributes, VCF INFO/FORMAT, BAM tags), so
-    predicates on cheap columns are applied before the expensive ones are parsed.
+  - `StagedDecoder`: a small per-format trait that decodes named columns for chosen rows.
+    A scan decodes only the columns its filters read (cheap ones first), filters, and then
+    decodes the rest of the projection for the surviving rows. No column is built for all
+    rows unless a filter reads it.
   - `IndexedScan`: region derivation, clamping to the index, chromosome validation, index
     loading by format (TBI, CSI, BAI, CRAI), balanced splitting, and one definition of which
     sub-region owns a record. Positions stay `u64` until the final column conversion.

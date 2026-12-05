@@ -29,10 +29,10 @@ flowchart TB
   end
   subgraph NEW["Proposed: decided per batch, in core"]
     direction TB
-    B1["Read record"] --> B2["StagedDecoder.push<br/>cheap columns, already as OUTPUT values"]
-    B2 --> B3["Cheap RecordBatch"]
+    B1["Read record"] --> B2["StagedDecoder.push<br/>record kept, nothing decoded"]
+    B2 --> B3["Decode only the columns the filters read<br/>cheapest first, as OUTPUT values"]
     B3 --> B4{"ScanFilter.keep_early<br/>DataFusion expressions<br/>on the emitted arrays"}
-    B4 -- "keep mask" --> B5["StagedDecoder.rest<br/>expensive columns, kept rows only"]
+    B4 -- "keep mask" --> B5["Decode the rest of the projection<br/>kept rows only"]
     B5 --> B6["ScanFilter.finish<br/>remaining predicates, projection"]
     B6 --> B7["RecordBatch"]
   end
@@ -45,9 +45,9 @@ flowchart TB
   in A5 but not in A3, drops rows before DataFusion can see them.
 - **Proposed** the decision (B4, B6) reads the arrays that are emitted, with DataFusion's
   own expression code, so there is nothing to keep in agreement.
-- **Work done for a rejected row:** today A1 to A3; proposed B1 to B4, that is, its cheap
-  columns are built before it is dropped. Expensive columns are skipped for rejected rows
-  in both. This difference is the unmeasured cost discussed under Risks.
+- **Work done for a rejected row:** today A1 to A3; proposed B1 to B4, that is, the
+  columns the filters read are built as arrays before it is dropped. No other column is
+  decoded for a rejected row. This difference is the unmeasured cost discussed under Risks.
 
 ## Goals / Non-Goals
 
@@ -69,7 +69,7 @@ impl ScanFilter {
     pub fn try_new(filters: &[Expr], scan_schema: &SchemaRef, cheap: &[&str]) -> Result<Self>;
     /// Columns the scan must decode: the projection plus every column a filter reads.
     pub fn decode_set(&self, projection: Option<&[usize]>) -> Vec<usize>;
-    /// Rows of the cheap batch that survive the predicates reading only cheap columns.
+    /// Rows that survive the predicates of one stage, given the columns that stage reads.
     pub fn keep_early(&self, cheap: &RecordBatch) -> Result<BooleanArray>;
     /// Applies the remaining predicates and the final projection.
     pub fn finish(&self, batch: RecordBatch) -> Result<RecordBatch>;
@@ -84,24 +84,41 @@ predicate that cannot be compiled is not pushed. Alternatives considered:
 - *Move GFF/GTF onto `core::record_filter`.* Removes two copies but keeps a hand-written
   evaluator on raw values, which is where #285 (pairs, already on the core path) comes from.
 
-### 2. Decoding is staged so that expensive columns are parsed for survivors only
+### 2. Only what is needed is decoded, in stages
+
+A scan needs two things decoded: the columns its filters read, to decide, and the projected
+columns of the rows that survive. Nothing else is built, and no column is built for all
+rows unless a filter reads it.
 
 ```rust
+pub enum DecodeCost { Cheap, Expensive }
+
 pub trait StagedDecoder {
-    /// Whatever the format keeps per record to decode the rest later (a line, a record).
+    /// Whatever the format keeps per record to decode it later (a line, a record).
     type Pending;
-    fn cheap_columns(&self) -> &'static [&'static str];
-    /// Appends the cheap columns of one record, in output representation.
+    /// Relative cost of decoding a column; used only to order the filter stages.
+    fn cost(&self, column: usize) -> DecodeCost;
+    /// Keeps one record for the current batch without decoding it.
     fn push(&mut self, record: Self::Pending) -> Result<()>;
-    fn cheap_batch(&mut self) -> Result<RecordBatch>;
-    /// Decodes the remaining requested columns for the kept records only.
-    fn rest(&mut self, keep: &BooleanArray, columns: &[usize]) -> Result<Vec<ArrayRef>>;
+    /// Decodes the given columns, in output representation, for the kept rows of the
+    /// current batch (`None` means every row).
+    fn decode(&mut self, columns: &[usize], keep: Option<&BooleanArray>) -> Result<Vec<ArrayRef>>;
 }
 ```
 
-The core driver runs: read records, `push`, `keep_early`, `rest`, `finish`. A format with no
-expensive columns returns everything from `cheap_batch`. The "value of column X" is produced
-in exactly one place per format, and the filter reads that value.
+The core driver, per batch:
+
+1. `push` every record. Nothing is decoded yet.
+2. No filters: `decode` the projection once. This is the work done today.
+3. With filters: `decode` the columns read by predicates on cheap columns and filter; then
+   `decode` the columns read by the remaining predicates for the kept rows and filter again.
+4. `decode` the rest of the projection for the surviving rows.
+
+Example, `SELECT gene_name FROM gff WHERE type = 'gene'`: `type` is decoded for every row,
+`gene_name` only for genes, and the other seven fixed columns never. "Cheap" and "expensive"
+are a cost label chosen per format (a BAM sequence is a fixed field but expensive); they
+order the stages and nothing else. The "value of column X" is still produced in exactly one
+place per format, and the filter reads that value.
 
 ### 3. One indexed-scan planner
 
@@ -147,13 +164,12 @@ checks both directions. A split scan is also compared row for row with a one-par
 ## Risks / Trade-offs
 
 - **Cost of decoding dropped rows. Not measured yet.** Today a rejected record costs a
-  line split and a comparison; no Arrow value is built for it. In this design every record
-  first gets its cheap columns appended to the builders, then the batch is filtered, then
-  the expensive columns are decoded for the survivors. The extra work is therefore the
-  cheap columns of rejected rows plus one batch filter. Example: `type = 'gene'` keeps a
-  small fraction of a GENCODE annotation; the other lines now have eight fixed values built
-  and thrown away, while their attributes, which dominate parse time, are still never
-  parsed. Whether that costs 1% or 30% is unknown until it is benchmarked.
+  line split and a comparison; no Arrow value is built for it. In this design the columns
+  a filter reads are built as arrays for every record of the batch, the batch is filtered,
+  and every other column is decoded for the survivors only. The extra work is therefore
+  the filter columns of rejected rows plus one batch filter. Example: `type = 'gene'` keeps
+  a small fraction of a GENCODE annotation; for the other lines one string (`type`) is
+  built and thrown away, and nothing else is decoded. Whether that costs 1% or 30% is unknown until it is benchmarked.
   - *Gate.* Before a format is migrated, the queries of `tasks.md` section 3 are timed on
     the old and the new reader. If the new one is more than 5% slower on any of them, the
     format is not migrated as is. The 5% figure is a proposal, not a measurement.
