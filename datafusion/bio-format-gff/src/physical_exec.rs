@@ -1387,6 +1387,15 @@ async fn get_indexed_gff_stream(
                         Err(_) => Ok(0),
                     }
                 };
+                // Decide ownership on the file's start in u64, before any conversion: the
+                // index also returns records that merely overlap the region, and one this
+                // region does not own must not fail the query with its out-of-range end.
+                if let Ok(file_start) = fields[3].parse::<u64>()
+                    && (region.start.is_some_and(|rs| file_start < rs)
+                        || region.end.is_some_and(|re| file_start > re))
+                {
+                    continue;
+                }
                 let start_1based = coordinate(fields[3], "start")?;
                 let end_1based = coordinate(fields[4], "end")?;
 

@@ -51,23 +51,47 @@ pub fn restrict_to_query_bounds(
     assignments: Vec<PartitionAssignment>,
     query_regions: &[GenomicRegion],
 ) -> Vec<PartitionAssignment> {
-    assignments
+    // A full scan has no bounds to restore.
+    if assignments.is_empty()
+        || query_regions
+            .iter()
+            .all(|query| query.start.is_none() && query.end.is_none())
+    {
+        return assignments;
+    }
+    // One entry per chromosome: its query region, or `None` when it has several.
+    let mut bounds: std::collections::HashMap<&str, Option<&GenomicRegion>> =
+        std::collections::HashMap::with_capacity(query_regions.len());
+    for query in query_regions {
+        bounds
+            .entry(query.chrom.as_str())
+            .and_modify(|seen| *seen = None)
+            .or_insert(Some(query));
+    }
+    // A partition left without regions would still open the file and its index, so it
+    // is dropped; one empty partition remains when nothing survives, so that the scan
+    // still has a partition to run.
+    let mut restricted: Vec<PartitionAssignment> = assignments
         .into_iter()
-        .map(|mut assignment| {
+        .filter_map(|mut assignment| {
             assignment.regions = assignment
                 .regions
                 .into_iter()
-                .filter_map(|region| {
-                    let mut same_chrom = query_regions.iter().filter(|q| q.chrom == region.chrom);
-                    match (same_chrom.next(), same_chrom.next()) {
-                        (Some(query), None) => restrict(region, query),
-                        _ => Some(region),
-                    }
+                .filter_map(|region| match bounds.get(region.chrom.as_str()) {
+                    Some(Some(query)) => restrict(region, query),
+                    _ => Some(region),
                 })
                 .collect();
-            assignment
+            (!assignment.regions.is_empty()).then_some(assignment)
         })
-        .collect()
+        .collect();
+    if restricted.is_empty() {
+        restricted.push(PartitionAssignment {
+            regions: Vec::new(),
+            total_estimated_bytes: 0,
+        });
+    }
+    restricted
 }
 
 fn restrict(mut region: GenomicRegion, query: &GenomicRegion) -> Option<GenomicRegion> {
@@ -1162,6 +1186,19 @@ mod restrict_to_query_bounds_tests {
             bounds(region(Some(6_000), None)),
             [(Some(6_000), Some(9_000)), (Some(9_001), None)]
         );
+        // A partition whose regions are all pruned is dropped; one empty partition is
+        // kept when nothing survives.
+        let mut two = splits.clone();
+        two.push(PartitionAssignment {
+            regions: vec![region(Some(9_001), None)],
+            total_estimated_bytes: 0,
+        });
+        assert_eq!(
+            restrict_to_query_bounds(two.clone(), &[region(None, Some(1_000))]).len(),
+            1
+        );
+        let nothing = restrict_to_query_bounds(two, &[region(Some(1), Some(0))]);
+        assert!(nothing.len() == 1 && nothing[0].regions.is_empty());
         // An unbounded query changes nothing.
         assert_eq!(bounds(region(None, None)).len(), 3);
     }
