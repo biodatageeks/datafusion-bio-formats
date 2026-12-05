@@ -43,6 +43,10 @@ where
 {
     let mut position = 0usize;
     loop {
+        if position == buffer.len() {
+            // The buffer ends with a line end: read on, the limit may lie further.
+            return Ok((position, Stop::Exhausted));
+        }
         if spill.is_empty() && position >= limit {
             return Ok((position, Stop::Limit));
         }
@@ -259,11 +263,10 @@ impl IndexedLines {
             };
             let available = self.reader.fill_buf()?.len();
             if available == 0 {
-                // End of the file inside a chunk.
-                self.chunks = Vec::new().into_iter();
+                // The file ends inside the chunk: the chunk ends with it.
                 self.chunk_end = None;
                 flush_spill(&mut self.spill, &mut consumer)?;
-                return Ok(true);
+                continue;
             }
             // The buffer is the rest of the current block and starts at `position`.
             let position = self.reader.virtual_position();
@@ -477,10 +480,14 @@ mod tests {
         let mut starts = Vec::new();
         {
             let mut writer = bgzf::io::Writer::new(File::create(&path).unwrap());
-            for line in &lines {
+            for (index, line) in lines.iter().enumerate() {
                 starts.push(writer.virtual_position());
                 writer.write_all(line.as_bytes()).unwrap();
                 writer.write_all(b"\n").unwrap();
+                // Some blocks end exactly at a line end, as those of `bgzip` often do.
+                if index % 1000 == 999 {
+                    writer.flush().unwrap();
+                }
             }
             starts.push(writer.virtual_position());
             writer.finish().unwrap();
