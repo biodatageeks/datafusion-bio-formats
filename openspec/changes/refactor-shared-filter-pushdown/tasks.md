@@ -1,0 +1,27 @@
+## 1. Test kit first
+- [ ] 1.1 Create `datafusion-bio-format-testkit` (dev-only) from the harness in `bio-format-gff/tests/pushdown_differential_test.rs`
+- [ ] 1.2 Point the GFF and GTF differential tests at it; results unchanged
+- [ ] 1.3 Add differential tests for pairs, VCF, BCF, BAM, CRAM, BigBed; record the failures as the baseline (expected: #283, #285, #286, #288, #290)
+
+## 2. Core module
+- [ ] 2.1 `pushdown::ScanFilter` (compile, early/late evaluation, decode set = projection plus filter columns)
+- [ ] 2.2 `pushdown::StagedDecoder` trait and the batch driver
+- [ ] 2.3 `pushdown::IndexedScan` (index loading by format, clamp, chromosome check, split, ownership, `u64` positions)
+- [ ] 2.4 `pushdown::classify_filters`
+- [ ] 2.5 Unit tests for each; `IndexedScan` reuses the cases fixed in #282
+
+## 3. Benchmark gate
+- [ ] 3.1 Benchmark GFF and GTF on GENCODE: full scan, `chrom` plus range, `type = 'gene'`, attribute equality; local, BGZF and indexed
+- [ ] 3.2 Decide per format whether a raw prefilter is kept (rule in `design.md`)
+
+## 4. Migrate formats, one PR each
+- [ ] 4.1 GFF and GTF; delete both `filter_utils` evaluators and region helpers
+- [ ] 4.2 pairs (closes #285)
+- [ ] 4.3 VCF and BCF (closes #288 items 2, 3 and 5; item 4 through `IndexedScan`)
+- [ ] 4.4 BAM and CRAM (closes #286; #283 ownership part)
+- [ ] 4.5 BigBed/BigWig and ensembl-cache (closes #290, #287 item 1)
+- [ ] 4.6 Remove unused parts of `core::record_filter`, `genomic_filter` and the six `build_noodles_region` copies
+
+## 5. Follow-up decision
+- [ ] 5.1 For each migrated format, evaluate declaring `Exact` pushdown (removes the second filter and lets `LIMIT` reach filtered scans)
+- [ ] 5.2 Update the pushdown section of the docs and the changelog

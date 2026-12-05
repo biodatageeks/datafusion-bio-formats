@@ -1,0 +1,61 @@
+## ADDED Requirements
+
+### Requirement: Pushed filters agree with emitted values
+A table provider that accepts a filter in `supports_filters_pushdown` SHALL return, for every
+query, the same rows as the same query evaluated on a fully materialized copy of the table.
+
+#### Scenario: Predicate on a converted column
+- **WHEN** a 0-based GFF table is queried with `start = 99` and the file holds a feature starting at 1-based position 100
+- **THEN** the feature is returned
+
+#### Scenario: Predicate the scan cannot evaluate
+- **WHEN** a pushed predicate uses a function, literal type or column the scan does not understand
+- **THEN** the scan keeps the row and DataFusion's own filter decides
+
+#### Scenario: Float ordering
+- **WHEN** a `score` column holds NaN and the query is `score > 30`
+- **THEN** the result is the one DataFusion gives on the materialized table
+
+### Requirement: One shared filter evaluation
+Format crates SHALL evaluate pushed filters only through `bio-format-core::pushdown`, on the
+Arrow values the scan emits, and SHALL NOT contain their own predicate evaluation.
+
+#### Scenario: New format
+- **WHEN** a new format provider implements `StagedDecoder`
+- **THEN** filter pushdown works for every column of its schema without format-specific predicate code
+
+#### Scenario: Expensive columns
+- **WHEN** a query filters on a fixed column and selects an attribute column
+- **THEN** attributes are decoded only for the rows the fixed-column predicate keeps
+
+### Requirement: One shared indexed-scan planner
+Providers that read through a TBI, CSI, BAI or CRAI index SHALL obtain their index queries
+and sub-region ownership from `bio-format-core::pushdown`.
+
+#### Scenario: Chromosome not in the index
+- **WHEN** a query names a chromosome the index does not list, alone or inside an `IN` list
+- **THEN** that chromosome contributes zero rows and the query does not fail
+
+#### Scenario: Bound outside the index range
+- **WHEN** a query bound is 0, is above the largest position the index accepts, or makes the range empty
+- **THEN** the matching rows (possibly none) are returned and the query does not fail
+
+#### Scenario: Region split across partitions
+- **WHEN** one chromosome is split into several sub-regions
+- **THEN** every record is returned exactly once, and no sub-region reads past the bounds of the query
+
+#### Scenario: CSI index
+- **WHEN** a file has only a `.csi` index
+- **THEN** the indexed path is used, including size estimates for splitting
+
+### Requirement: Pushdown conformance test
+Every provider that accepts a pushed filter SHALL run the shared differential test in CI on
+at least one plain, one compressed and one indexed fixture.
+
+#### Scenario: Regression in a format reader
+- **WHEN** a change makes a pushed predicate return different rows than the materialized table
+- **THEN** the conformance test of that format fails and names the predicate and both row counts
+
+#### Scenario: Split scan baseline
+- **WHEN** the conformance test runs with several partitions
+- **THEN** the rows are also compared, including duplicates, with a one-partition scan
