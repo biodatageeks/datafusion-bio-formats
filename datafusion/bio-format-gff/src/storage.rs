@@ -931,6 +931,132 @@ impl GffLocalReader {
     }
 }
 
+/// Estimates compressed byte sizes per region from a TBI or CSI index.
+///
+/// A CSI is read with the CSI reader; the tabix estimator cannot parse one and would give
+/// every region the same size, which leaves a large chromosome unsplit.
+pub fn estimate_sizes_from_index(
+    index_path: &str,
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+    contig_names: &[String],
+    contig_lengths: &[u64],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
+    if index_path.ends_with(".csi")
+        && let Ok(index) = noodles_csi::fs::read(index_path)
+    {
+        return estimate_sizes_from_binning_index(&index, regions, contig_names, contig_lengths);
+    }
+    estimate_sizes_from_tbi(index_path, regions, contig_names, contig_lengths)
+}
+
+fn bin_end_position(bin_id: usize, min_shift: u8, depth: u8) -> Option<u64> {
+    (0..=depth).find_map(|level| {
+        let level_bin_count = 1usize << (level * 3);
+        let level_first_bin = (level_bin_count - 1) / 7;
+        let level_end_bin = level_first_bin + level_bin_count;
+
+        (level_first_bin..level_end_bin).contains(&bin_id).then(|| {
+            let bins_from_start = (bin_id - level_first_bin + 1) as u64;
+            let bin_span = 1u64 << (min_shift + (depth - level) * 3);
+            bins_from_start * bin_span
+        })
+    })
+}
+
+/// Estimates compressed byte sizes per region from the bins of a binning index.
+fn estimate_sizes_from_binning_index<I>(
+    index: &noodles_csi::binning_index::index::Index<I>,
+    regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
+    contig_names: &[String],
+    contig_lengths: &[u64],
+) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate>
+where
+    I: noodles_csi::binning_index::index::reference_sequence::index::Index,
+{
+    use datafusion_bio_format_core::partition_balancer::RegionSizeEstimate;
+    use noodles_csi::binning_index::BinningIndex;
+
+    let min_shift = index.min_shift();
+    let depth = index.depth();
+    let leaf_bin_first = ((1usize << (depth * 3)) - 1) / 7;
+    let leaf_bin_last = leaf_bin_first + (1usize << (depth * 3)) - 1;
+    let leaf_bin_span = 1u64 << min_shift;
+
+    let contig_name_to_idx: std::collections::HashMap<&str, usize> = contig_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+
+    regions
+        .iter()
+        .map(|region| {
+            let ref_idx = contig_name_to_idx.get(region.chrom.as_str()).copied();
+            let estimated_bytes = ref_idx
+                .and_then(|idx| {
+                    index.reference_sequences().get(idx).map(|ref_seq| {
+                        let mut min_offset = u64::MAX;
+                        let mut max_offset = 0u64;
+                        for (_bin_id, bin) in ref_seq.bins() {
+                            for chunk in bin.chunks() {
+                                let start = chunk.start().compressed();
+                                let end = chunk.end().compressed();
+                                min_offset = min_offset.min(start);
+                                max_offset = max_offset.max(end);
+                            }
+                        }
+                        max_offset.saturating_sub(min_offset)
+                    })
+                })
+                .unwrap_or(1);
+
+            let mut nonempty_bin_positions: Vec<u64> = ref_idx
+                .and_then(|idx| index.reference_sequences().get(idx))
+                .map(|ref_seq| {
+                    ref_seq
+                        .bins()
+                        .keys()
+                        .copied()
+                        .filter(|&bin_id| (leaf_bin_first..=leaf_bin_last).contains(&bin_id))
+                        .map(|bin_id| ((bin_id - leaf_bin_first) as u64) * leaf_bin_span + 1)
+                        .collect()
+                })
+                .unwrap_or_default();
+            nonempty_bin_positions.sort_unstable();
+
+            let contig_length = ref_idx
+                .and_then(|idx| contig_lengths.get(idx).copied())
+                .filter(|&len| len > 0)
+                .or_else(|| {
+                    nonempty_bin_positions
+                        .last()
+                        .map(|&max_pos| max_pos + leaf_bin_span - 1)
+                })
+                .or_else(|| {
+                    ref_idx
+                        .and_then(|idx| index.reference_sequences().get(idx))
+                        .and_then(|ref_seq| {
+                            ref_seq
+                                .bins()
+                                .keys()
+                                .copied()
+                                .filter_map(|bin_id| bin_end_position(bin_id, min_shift, depth))
+                                .max()
+                        })
+                });
+
+            RegionSizeEstimate {
+                region: region.clone(),
+                estimated_bytes,
+                contig_length,
+                unmapped_count: 0,
+                nonempty_bin_positions,
+                leaf_bin_span,
+            }
+        })
+        .collect()
+}
+
 /// Estimate compressed byte sizes per region from a TBI (tabix) index.
 ///
 /// Reads the tabix index and estimates the compressed byte range for each genomic region

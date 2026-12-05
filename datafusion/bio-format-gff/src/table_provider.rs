@@ -322,7 +322,7 @@ impl TableProvider for GffTableProvider {
             if !regions.is_empty() {
                 // Use balanced partitioning with index size estimates
                 let target_partitions = state.config().target_partitions();
-                let estimates = crate::storage::estimate_sizes_from_tbi(
+                let estimates = crate::storage::estimate_sizes_from_index(
                     index_path,
                     &regions,
                     &self.contig_names,

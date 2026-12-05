@@ -1374,8 +1374,21 @@ async fn get_indexed_gff_stream(
                 let chrom = fields[0].to_string();
                 let source_str = fields[1].to_string();
                 let type_str = fields[2].to_string();
-                let start_1based: u32 = fields[3].parse().unwrap_or(0);
-                let end_1based: u32 = fields[4].parse().unwrap_or(0);
+                // A CSI can index positions past u32::MAX; the columns are UInt32, so such a
+                // coordinate is an error rather than a silent 0.
+                let coordinate = |field: &str, name: &str| -> std::io::Result<u32> {
+                    match field.parse::<u64>() {
+                        Ok(value) => u32::try_from(value).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("GFF {name} {value} is out of range for a UInt32 column"),
+                            )
+                        }),
+                        Err(_) => Ok(0),
+                    }
+                };
+                let start_1based = coordinate(fields[3], "start")?;
+                let end_1based = coordinate(fields[4], "end")?;
 
                 // Skip records outside the sub-region bounds (TBI/CSI bins may return
                 // overlapping records at sub-region boundaries)

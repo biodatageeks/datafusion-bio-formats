@@ -422,3 +422,29 @@ async fn csi_index_is_used_and_matches_post_scan() -> Result<()> {
     report(checked, found);
     Ok(())
 }
+
+#[tokio::test]
+async fn csi_splits_a_single_large_contig_and_matches_post_scan() -> Result<()> {
+    // One chromosome over many bins: splitting it needs the size estimates of the CSI.
+    let path = "tests/fixtures/single_contig_csi.gff3.gz";
+    let ctx = register(path, &["ID"], true, 4).await?;
+    let plan = ctx.table("gff").await?.create_physical_plan().await?;
+    assert_eq!(plan.output_partitioning().partition_count(), 4);
+    let (checked, found) = check_file(path, &["ID"], true, 4, 2).await?;
+    report(checked, found);
+    Ok(())
+}
+
+#[tokio::test]
+async fn coordinate_beyond_u32_is_an_error_on_indexed_gff() {
+    // The file holds a feature at 4294967296-4294967300; the columns are UInt32. Reading
+    // it (here already when the helper materializes the table) must fail, not emit 0.
+    let read = async {
+        let ctx = register("tests/fixtures/beyond_u32_csi.gff3.gz", &["ID"], false, 1).await?;
+        ctx.sql("SELECT * FROM gff").await?.collect().await
+    };
+    let error = read
+        .await
+        .expect_err("a coordinate past u32::MAX must not be emitted");
+    assert!(error.to_string().contains("out of range"), "{error}");
+}
