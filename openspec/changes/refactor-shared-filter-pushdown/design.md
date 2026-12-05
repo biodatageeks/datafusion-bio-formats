@@ -120,6 +120,26 @@ are a cost label chosen per format (a BAM sequence is a fixed field but expensiv
 order the stages and nothing else. The "value of column X" is still produced in exactly one
 place per format, and the filter reads that value.
 
+#### Worked example
+
+`SELECT name, start FROM t WHERE gene = 'X' AND sequence = 'YYY'`, where the format labels
+`gene` cheap and `sequence` expensive. Per batch:
+
+1. Hold all records of the batch undecoded.
+2. Decode `gene` for every record; drop the rows where it is not `'X'`.
+3. Decode `sequence` only for the rows that passed; drop the ones that are not `'YYY'`.
+4. Decode `name` and `start` only for the survivors and emit them.
+
+Rules the driver follows:
+
+- **A column is decoded once.** If `gene` or `sequence` were also selected, the array built
+  for filtering is reused. A column that is only filtered on is dropped from the output.
+- **Early exit.** If step 2 keeps no row, steps 3 and 4 are skipped for that batch.
+- **Only `AND` is split.** `gene = 'X' OR sequence = 'YYY'` cannot be decided from `gene`
+  alone, so both columns are decoded for every row and filtered in one step.
+- **The cost labels give the order.** `gene` runs first because it is cheap. Two cheap
+  columns are decoded together in one step.
+
 ### 3. One indexed-scan planner
 
 ```rust
