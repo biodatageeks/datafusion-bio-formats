@@ -442,9 +442,11 @@ Peak resident size, current reader against the staged prototype, system allocato
 
 - **Most queries:** both between 30 and 75 MiB; the prototype is from 11 MiB lower to
   18 MiB higher. The largest increase is `*` `WHERE strand = '+'` on BGZF (56 to 74 MiB).
-- **Against the same parser with pushdown off,** staged pushdown is lower on selective
-  queries, because fewer rows are built (`*` `WHERE type = 'gene'`: 71 to 46 MiB, and 230
-  to 51 MiB with nested attributes), and within 5 MiB otherwise.
+- **Against the same parser with pushdown off,** peak resident size is lower with staged
+  pushdown on selective queries (`*` `WHERE type = 'gene'`: 71 to 46 MiB, and 230 to
+  51 MiB with nested attributes) and within 5 MiB otherwise. Peak footprint, which
+  excludes memory the allocator keeps after freeing, differs by at most 10 MiB on every
+  query (32 against 28 MiB on the nested one), so the design is neutral for live memory.
 - **Nested attributes, unfiltered:** 195 MiB current, 228 MiB prototype. With mimalloc
   the same query peaks at 38 and 41 MiB, so most of this is memory the system allocator
   keeps, not live data.
@@ -457,7 +459,14 @@ Peak resident size, current reader against the staged prototype, system allocato
 - During the first run of the current-reader comparison the machine slept twice (the timer
   does not advance during sleep) and another process used one core while the indexed
   queries ran. The indexed figures are the least reliable.
-- The profiles are one sampling window per query.
+- The profiles are one sampling window per query, taken while other jobs ran; only the
+  proportions are meaningful.
+- The second pass (pushdown off and on) ran without sleep events but on a machine in
+  interactive use. Ratios within one pass are reliable; seconds across passes differ by
+  up to 8%.
+- The prototype reports an error for a line whose `start`, `end` or `score` cannot be
+  parsed, where the current reader skips it. The file has no such line, so this does not
+  affect the timings, but a migration has to settle which behaviour is kept.
 
 ## Risks / Trade-offs
 
