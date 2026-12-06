@@ -283,7 +283,11 @@ impl TableProvider for GtfTableProvider {
                     &self.contig_names,
                     &[],
                 );
-                let assignments = balance_partitions(estimates, target_partitions);
+                let assignments =
+                    datafusion_bio_format_core::partition_balancer::restrict_to_query_bounds(
+                        balance_partitions(estimates, target_partitions),
+                        &regions,
+                    );
                 let num_partitions = assignments.len();
 
                 let residual_filters: Vec<Expr> = filters

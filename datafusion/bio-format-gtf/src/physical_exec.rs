@@ -698,17 +698,29 @@ async fn get_remote_gtf_stream(
     Ok(stream)
 }
 
+/// Build a noodles Region from a GenomicRegion.
+///
+/// The region is assembled from its parts, so a chromosome name is never re-parsed (names
+/// may contain `:`).
 fn build_noodles_region(region: &GenomicRegion) -> Result<noodles_core::Region, DataFusionError> {
-    let region_str = match (region.start, region.end) {
-        (Some(start), Some(end)) => format!("{}:{}-{}", region.chrom, start, end),
-        (Some(start), None) => format!("{}:{}", region.chrom, start),
-        (None, Some(end)) => format!("{}:1-{}", region.chrom, end),
-        (None, None) => region.chrom.clone(),
+    let position = |value: u64| {
+        usize::try_from(value)
+            .ok()
+            .and_then(|value| noodles_core::Position::try_from(value).ok())
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Invalid position {value} in region for '{}'",
+                    region.chrom
+                ))
+            })
     };
-
-    region_str
-        .parse::<noodles_core::Region>()
-        .map_err(|e| DataFusionError::Execution(format!("Invalid region '{region_str}': {e}")))
+    let interval: noodles_core::region::Interval = match (region.start, region.end) {
+        (Some(start), Some(end)) => (position(start)?..=position(end)?).into(),
+        (Some(start), None) => (position(start)?..).into(),
+        (None, Some(end)) => (..=position(end)?).into(),
+        (None, None) => (..).into(),
+    };
+    Ok(noodles_core::Region::new(region.chrom.as_str(), interval))
 }
 
 /// Get a streaming RecordBatch stream from an indexed GTF file for one or more regions.
@@ -748,10 +760,23 @@ async fn get_indexed_gtf_stream(
                 continue;
             }
 
-            let region_start_1based = region.start.map(|s| s as u32);
-            let region_end_1based = region.end.map(|e| e as u32);
+            // A chromosome the index does not list has no records, and neither does a
+            // region the index cannot address: both are empty, not errors.
+            if !indexed_reader.has_contig(&region.chrom) {
+                continue;
+            }
+            // The query may cover more than the region; the bounds below stay the original
+            // ones, so each record is still kept by exactly one sub-region.
+            let Some(query_region) = region.clamp_to_index(indexed_reader.max_position())
+            else {
+                continue;
+            };
 
-            let noodles_region = build_noodles_region(region)?;
+            let bound = |position: u64| u32::try_from(position).unwrap_or(u32::MAX);
+            let region_start_1based = region.start.map(bound);
+            let region_end_1based = region.end.map(bound);
+
+            let noodles_region = build_noodles_region(&query_region)?;
 
             let records = indexed_reader.query(&noodles_region).map_err(|e| {
                 DataFusionError::Execution(format!("GTF region query failed: {e}"))

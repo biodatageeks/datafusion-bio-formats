@@ -1,3 +1,4 @@
+use crate::filter_utils::{evaluate_filters_against_record, start_in_output_coordinates};
 use crate::storage::{GffLocalReader, GffRecordTrait, GffRemoteReader, IndexedGffReader};
 use async_stream::__private::AsyncStream;
 use async_stream::try_stream;
@@ -220,27 +221,10 @@ fn parse_gff_attributes_to_vec(attributes_str: &str) -> Vec<Attribute> {
             let key = &pair[..eq_pos];
             let value = &pair[eq_pos + 1..];
 
-            // Only do expensive operations when absolutely necessary
-            let decoded_value = if value.starts_with('"') && value.ends_with('"') {
-                // Remove quotes - avoid string allocation until necessary
-                value[1..value.len() - 1].to_string()
-            } else if value.contains('%') {
-                // Only do URL decoding if % is found
-                value
-                    .replace("%3B", ";")
-                    .replace("%3D", "=")
-                    .replace("%26", "&")
-                    .replace("%2C", ",")
-                    .replace("%09", "\t")
-            } else {
-                // Most common case - direct string conversion
-                value.to_string()
-            };
-
             // Create Attribute struct directly - preserves order
             attributes.push(Attribute {
                 tag: key.to_string(),
-                value: Some(decoded_value),
+                value: Some(crate::storage::decode_attribute_value(value)),
             });
         }
     }
@@ -303,18 +287,7 @@ fn load_attributes_unnest_from_string(
                 let key = &pair[..eq_pos];
                 if wanted.contains(key) {
                     let value = &pair[eq_pos + 1..];
-                    let decoded_value = if value.starts_with('"') && value.ends_with('"') {
-                        value[1..value.len() - 1].to_string()
-                    } else if value.contains('%') {
-                        value
-                            .replace("%3B", ";")
-                            .replace("%3D", "=")
-                            .replace("%26", "&")
-                            .replace("%2C", ",")
-                            .replace("%09", "\t")
-                    } else {
-                        value.to_string()
-                    };
+                    let decoded_value = crate::storage::decode_attribute_value(value);
                     attributes_map.insert(key.to_string(), decoded_value);
                 }
             }
@@ -636,7 +609,12 @@ async fn get_remote_gff_stream(
             // TODO: Implement attribute extraction for remote GFF records
             let attributes_str = String::new(); // Placeholder for now
 
-            if !crate::filter_utils::evaluate_filters_against_record(&temp_record, &filters, &attributes_str) {
+            if !evaluate_filters_against_record(
+                &temp_record,
+                &filters,
+                &attributes_str,
+                coordinate_system_zero_based,
+            ) {
                 continue; // Skip this record, it doesn't pass the filters
             }
 
@@ -645,9 +623,10 @@ async fn get_remote_gff_stream(
                 chroms.push(record.reference_sequence_name().to_string());
             }
             if needs_start {
-                // noodles normalizes all positions to 1-based; subtract 1 for 0-based output
-                let start_pos = record.start().get() as u32;
-                poss.push(if coordinate_system_zero_based { start_pos - 1 } else { start_pos });
+                poss.push(start_in_output_coordinates(
+                    record.start().get() as u32,
+                    coordinate_system_zero_based,
+                ));
             }
             if needs_end {
                 pose.push(record.end().get() as u32);
@@ -874,7 +853,12 @@ async fn get_local_gff(
 
             // Apply filters early - skip this record if it doesn't pass
             let attributes_str = record.attributes_string();
-            if !crate::filter_utils::evaluate_filters_against_record(&record, &filters, &attributes_str) {
+            if !evaluate_filters_against_record(
+                &record,
+                &filters,
+                &attributes_str,
+                coordinate_system_zero_based,
+            ) {
                 continue; // Skip this record, it doesn't pass the filters
             }
 
@@ -883,9 +867,10 @@ async fn get_local_gff(
                 chroms.push(record.reference_sequence_name());
             }
             if needs_start {
-                // noodles normalizes all positions to 1-based; subtract 1 for 0-based output
-                let start_pos = record.start();
-                poss.push(if coordinate_system_zero_based { start_pos - 1 } else { start_pos });
+                poss.push(start_in_output_coordinates(
+                    record.start(),
+                    coordinate_system_zero_based,
+                ));
             }
             if needs_end {
                 pose.push(record.end());
@@ -1251,17 +1236,28 @@ async fn get_stream(
 }
 
 /// Build a noodles Region from a GenomicRegion.
+///
+/// The region is assembled from its parts, so a chromosome name is never re-parsed (names
+/// may contain `:`).
 fn build_noodles_region(region: &GenomicRegion) -> Result<noodles_core::Region, DataFusionError> {
-    let region_str = match (region.start, region.end) {
-        (Some(start), Some(end)) => format!("{}:{}-{}", region.chrom, start, end),
-        (Some(start), None) => format!("{}:{}", region.chrom, start),
-        (None, Some(end)) => format!("{}:1-{}", region.chrom, end),
-        (None, None) => region.chrom.clone(),
+    let position = |value: u64| {
+        usize::try_from(value)
+            .ok()
+            .and_then(|value| noodles_core::Position::try_from(value).ok())
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Invalid position {value} in region for '{}'",
+                    region.chrom
+                ))
+            })
     };
-
-    region_str
-        .parse::<noodles_core::Region>()
-        .map_err(|e| DataFusionError::Execution(format!("Invalid region '{region_str}': {e}")))
+    let interval: noodles_core::region::Interval = match (region.start, region.end) {
+        (Some(start), Some(end)) => (position(start)?..=position(end)?).into(),
+        (Some(start), None) => (position(start)?..).into(),
+        (None, Some(end)) => (..=position(end)?).into(),
+        (None, None) => (..).into(),
+    };
+    Ok(noodles_core::Region::new(region.chrom.as_str(), interval))
 }
 
 /// Get a streaming RecordBatch stream from an indexed GFF file for one or more regions.
@@ -1340,11 +1336,24 @@ async fn get_indexed_gff_stream(
                 continue;
             }
 
-            // Sub-region bounds for deduplication (1-based, from partition balancer)
-            let region_start_1based = region.start.map(|s| s as u32);
-            let region_end_1based = region.end.map(|e| e as u32);
+            // A chromosome the index does not list has no records, and neither does a
+            // region the index cannot address: both are empty, not errors.
+            if !indexed_reader.has_contig(&region.chrom) {
+                continue;
+            }
+            // The query may cover more than the region; the bounds below stay the original
+            // ones, so each record is still kept by exactly one sub-region.
+            let Some(query_region) = region.clamp_to_index(indexed_reader.max_position())
+            else {
+                continue;
+            };
 
-            let noodles_region = build_noodles_region(region)?;
+            // Sub-region bounds for deduplication (1-based, from partition balancer)
+            let bound = |position: u64| u32::try_from(position).unwrap_or(u32::MAX);
+            let region_start_1based = region.start.map(bound);
+            let region_end_1based = region.end.map(bound);
+
+            let noodles_region = build_noodles_region(&query_region)?;
 
             let records = indexed_reader.query(&noodles_region).map_err(|e| {
                 DataFusionError::Execution(format!("GFF region query failed: {e}"))
@@ -1365,8 +1374,43 @@ async fn get_indexed_gff_stream(
                 let chrom = fields[0].to_string();
                 let source_str = fields[1].to_string();
                 let type_str = fields[2].to_string();
-                let start_1based: u32 = fields[3].parse().unwrap_or(0);
-                let end_1based: u32 = fields[4].parse().unwrap_or(0);
+                // A CSI can index positions past u32::MAX; the columns are UInt32, so such a
+                // coordinate is an error rather than a silent 0.
+                let coordinate = |field: &str, name: &str| -> std::io::Result<u32> {
+                    match field.parse::<u64>() {
+                        Ok(value) => u32::try_from(value).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("GFF {name} {value} is out of range for a UInt32 column"),
+                            )
+                        }),
+                        Err(_) => Ok(0),
+                    }
+                };
+                // Decide ownership on the file's start in u64, before any conversion: the
+                // index also returns records that merely overlap the region, and one this
+                // region does not own must not fail the query with its out-of-range end.
+                if let Ok(file_start) = fields[3].parse::<u64>()
+                    && (region.start.is_some_and(|rs| file_start < rs)
+                        || region.end.is_some_and(|re| file_start > re))
+                {
+                    continue;
+                }
+                let start_1based = coordinate(fields[3], "start")?;
+                // An end past the column range fails the query only if the record could be
+                // returned: one that a pushed `end` comparison rejects is skipped. Sub-region
+                // bounds play no part here, since a matching feature may span a split.
+                if let Ok(file_end) = fields[4].parse::<u64>()
+                    && file_end > u64::from(u32::MAX)
+                    && crate::filter_utils::raw_coordinate_rejected(
+                        &residual_filters,
+                        "end",
+                        file_end,
+                    )
+                {
+                    continue;
+                }
+                let end_1based = coordinate(fields[4], "end")?;
 
                 // Skip records outside the sub-region bounds (TBI/CSI bins may return
                 // overlapping records at sub-region boundaries)
@@ -1406,27 +1450,24 @@ async fn get_indexed_gff_stream(
                         phase: phase_val,
                         attributes: attributes_str.clone(),
                     };
-                    if !crate::filter_utils::evaluate_filters_against_record(
+                    if !evaluate_filters_against_record(
                         &temp_record,
                         &residual_filters,
                         &attributes_str,
+                        coordinate_system_zero_based,
                     ) {
                         continue;
                     }
                 }
 
-                // Convert coordinates
-                let start_val = if coordinate_system_zero_based {
-                    start_1based - 1
-                } else {
-                    start_1based
-                };
-
                 if needs_chrom {
                     chroms.push(chrom);
                 }
                 if needs_start {
-                    poss.push(start_val);
+                    poss.push(start_in_output_coordinates(
+                        start_1based,
+                        coordinate_system_zero_based,
+                    ));
                 }
                 if needs_end {
                     pose.push(end_1based);

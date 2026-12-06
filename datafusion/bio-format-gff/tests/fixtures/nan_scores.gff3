@@ -1,0 +1,8 @@
+##gff-version 3
+chr1	src	gene	10	15	-NaN	+	.	ID=g0
+chr1	src	gene	20	25	NaN	+	.	ID=g1
+chr1	src	gene	30	35	-0	+	.	ID=g2
+chr1	src	gene	40	45	0	+	.	ID=g3
+chr1	src	gene	50	55	1	+	.	ID=g4
+chr1	src	gene	60	65	2.5	+	.	ID=g5
+chr1	src	gene	70	75	.	+	.	ID=g6
