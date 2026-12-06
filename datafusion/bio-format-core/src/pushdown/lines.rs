@@ -110,7 +110,18 @@ impl LineReader {
     ///
     /// The file is opened once, and the bytes read for the detection are read again
     /// first: a pipe (`/dev/stdin`, a FIFO) cannot be opened or read a second time.
+    ///
+    /// Opening a FIFO waits for its writer and reading its first bytes waits for data,
+    /// so both run on a blocking thread: a writer on the same runtime can then run.
+    /// The lines themselves are read where the scan is polled, as for a regular file.
     pub async fn open(path: &str, options: &ObjectStorageOptions) -> io::Result<Self> {
+        let (path, options) = (path.to_string(), options.clone());
+        tokio::task::spawn_blocking(move || Self::open_blocking(&path, &options))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    fn open_blocking(path: &str, options: &ObjectStorageOptions) -> io::Result<Self> {
         let mut file = File::open(local_path(path))?;
         let mut header = Vec::new();
         let compression = match &options.compression_type {

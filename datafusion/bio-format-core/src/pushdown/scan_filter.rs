@@ -13,11 +13,11 @@ use datafusion::logical_expr::expr_rewriter::unnormalize_col;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown};
+use datafusion::logical_expr::{Expr, Operator, ScalarUDF, TableProviderFilterPushDown};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::{PhysicalExpr, create_physical_expr};
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// The table columns a predicate reads, or `None` when it cannot be evaluated by a scan:
 /// it is volatile, reads no column, or reads one the table does not have.
@@ -56,28 +56,37 @@ fn compiles(predicate: &Expr, schema: &SchemaRef) -> bool {
     .is_ok()
 }
 
-/// Functions that are pushed like a comparison: they accept every value of their
-/// argument types, never fail, are not volatile and read nothing but their arguments.
-const SAFE_FUNCTIONS: [&str; 13] = [
-    "upper",
-    "lower",
-    "length",
-    "char_length",
-    "character_length",
-    "octet_length",
-    "starts_with",
-    "ends_with",
-    "contains",
-    "trim",
-    "btrim",
-    "ltrim",
-    "rtrim",
-];
+/// Whether `function` is one of DataFusion's own functions that are pushed like a
+/// comparison: `upper`, `lower`, `character_length` (`length`, `char_length`),
+/// `octet_length`, `starts_with`, `ends_with`, `contains`, `btrim` (`trim`), `ltrim`
+/// and `rtrim`. They accept every value of their argument types, never fail, are not
+/// volatile and read nothing but their arguments.
+///
+/// The implementation is compared, not the name: a session can register its own
+/// function under the name of a built-in one, and nothing is known about that one.
+fn is_safe_function(function: &ScalarUDF) -> bool {
+    use datafusion::functions::{string, unicode};
+    static SAFE: LazyLock<Vec<Arc<ScalarUDF>>> = LazyLock::new(|| {
+        vec![
+            string::upper(),
+            string::lower(),
+            string::octet_length(),
+            string::starts_with(),
+            string::ends_with(),
+            string::contains(),
+            string::btrim(),
+            string::ltrim(),
+            string::rtrim(),
+            unicode::character_length(),
+        ]
+    });
+    SAFE.iter().any(|safe| safe.as_ref() == function)
+}
 
 /// Whether evaluating the expression can neither fail nor depend on anything but the
 /// values of the columns: comparisons, `IN`, `BETWEEN`, `LIKE`, null and truth tests,
 /// their `AND`/`OR`/`NOT` combinations, casts that every value passes, and the
-/// functions of [`SAFE_FUNCTIONS`].
+/// functions [`is_safe_function`] accepts.
 ///
 /// Any other function, arithmetic or a cast from text is none of these. A cast can fail on a
 /// row another conjunct rejects, and DataFusion decides by its own evaluation order
@@ -146,7 +155,7 @@ fn is_plain_predicate(expr: &Expr, schema: &DFSchema) -> bool {
             widens && plain(expr)
         }
         Expr::ScalarFunction(function) => {
-            SAFE_FUNCTIONS.contains(&function.name()) && function.args.iter().all(plain)
+            is_safe_function(&function.func) && function.args.iter().all(plain)
         }
         _ => false,
     }
@@ -160,9 +169,13 @@ fn is_plain_predicate(expr: &Expr, schema: &DFSchema) -> bool {
 /// null tests, a list of string functions, widening casts and their combinations).
 /// Everything else is `Unsupported`.
 ///
-/// If one filter of the query is not a plain predicate, none is pushed. The scan would
-/// otherwise remove rows on which that filter fails, and hide an error DataFusion
-/// reports on the full table.
+/// If one filter of the query is not a plain predicate, the scan removes no row with
+/// any of them: it would otherwise remove rows on which that filter fails, and hide an
+/// error DataFusion reports on the full table. The filters are then all reported
+/// `Inexact` all the same, provided one of them is plain. The scan has to see that one
+/// of them is not plain, and it still needs the plain ones for a record it cannot emit
+/// (a coordinate its column cannot hold): such a record fails the query unless a plain
+/// filter shows the query does not return it. See [`ScanFilter::removes_rows`].
 ///
 /// `Exact` is never declared: DataFusion keeps its own filter above the scan, which is
 /// what allows the scan to skip a predicate it could not compile or that an index
@@ -172,21 +185,45 @@ pub fn classify_filters(filters: &[&Expr], schema: &SchemaRef) -> Vec<TableProvi
         .iter()
         .map(|filter| unnormalize_col((*filter).clone()))
         .collect();
-    let all_plain = DFSchema::try_from(Arc::clone(schema)).is_ok_and(|df_schema| {
-        filters
-            .iter()
-            .all(|filter| is_plain_predicate(filter, &df_schema))
-    });
-    filters
+    let df_schema = DFSchema::try_from(Arc::clone(schema)).ok();
+    // The filters the scan can evaluate.
+    let usable: Vec<bool> = filters
         .iter()
         .map(|filter| {
-            if all_plain && scan_columns(filter, schema).is_some() && compiles(filter, schema) {
+            df_schema
+                .as_ref()
+                .is_some_and(|df_schema| is_plain_predicate(filter, df_schema))
+                && scan_columns(filter, schema).is_some()
+                && compiles(filter, schema)
+        })
+        .collect();
+    let all_plain = df_schema.as_ref().is_some_and(|df_schema| {
+        filters
+            .iter()
+            .all(|filter| is_plain_predicate(filter, df_schema))
+    });
+    let any_usable = usable.contains(&true);
+    usable
+        .iter()
+        .map(|&usable| {
+            if usable || (!all_plain && any_usable) {
                 TableProviderFilterPushDown::Inexact
             } else {
                 TableProviderFilterPushDown::Unsupported
             }
         })
         .collect()
+}
+
+/// The filters an index may select regions with: all of them when the scan removes
+/// rows with its filters, none otherwise (see [`ScanFilter::removes_rows`]).
+pub fn region_filters<'a>(filters: &'a [Expr], schema: &SchemaRef) -> &'a [Expr] {
+    let all_plain = DFSchema::try_from(Arc::clone(schema)).is_ok_and(|df_schema| {
+        filters
+            .iter()
+            .all(|filter| is_plain_predicate(&unnormalize_col(filter.clone()), &df_schema))
+    });
+    if all_plain { filters } else { &[] }
 }
 
 /// The predicates evaluated once the columns of one decode group are available.
@@ -205,6 +242,7 @@ pub struct ScanFilter {
     stages: Vec<FilterStage>,
     raw_equalities: Vec<(usize, Vec<u8>)>,
     predicates: usize,
+    removes_rows: bool,
 }
 
 impl std::fmt::Debug for ScanFilter {
@@ -226,6 +264,10 @@ impl ScanFilter {
     /// conjunct that is volatile or cannot be compiled is skipped, which is safe because
     /// the pushdown is `Inexact`. A conjunct belongs to the highest decode group among
     /// the columns it reads.
+    ///
+    /// When one of the filters is not a plain predicate, only the plain ones are
+    /// compiled and the scan does not remove rows with them
+    /// (see [`Self::removes_rows`]).
     pub fn try_new<D: StagedDecoder>(
         session: &dyn Session,
         filters: &[Expr],
@@ -234,9 +276,15 @@ impl ScanFilter {
         decoder: &D,
     ) -> Result<Option<Self>> {
         // Conjuncts by group, with the table columns each one reads.
+        let table_schema = DFSchema::try_from(Arc::clone(scan_schema))?;
+        let plain: Vec<bool> = filters
+            .iter()
+            .map(|filter| is_plain_predicate(&unnormalize_col(filter.clone()), &table_schema))
+            .collect();
+        let removes_rows = !plain.contains(&false);
         let mut by_group: Vec<Vec<(Expr, BTreeSet<usize>)>> = Vec::new();
         for (position, filter) in filters.iter().enumerate() {
-            if answered.contains(&position) {
+            if answered.contains(&position) || !plain[position] {
                 continue;
             }
             for conjunct in split_conjunction(filter) {
@@ -345,11 +393,28 @@ impl ScanFilter {
                 wide: wide_schema.zip(wide_predicates),
             });
         }
+        if !removes_rows {
+            raw_equalities.clear();
+        }
         Ok((!stages.is_empty()).then_some(Self {
             stages,
             raw_equalities,
             predicates: predicate_count,
+            removes_rows,
         }))
+    }
+
+    /// Whether the scan removes the rows its predicates reject.
+    ///
+    /// It does when every filter of the query is a plain predicate. Otherwise a filter
+    /// may fail on a row, and DataFusion has to see every row to report that as it
+    /// would on the full table. The predicates then decide one thing only: whether a
+    /// record the scan cannot emit, because a coordinate does not fit its column, is one
+    /// the query does not return anyway. Such a record is dropped; one that passes the
+    /// predicates fails the scan, also when a filter that is not plain would have
+    /// rejected it.
+    pub fn removes_rows(&self) -> bool {
+        self.removes_rows
     }
 
     /// The stages, in the order they are evaluated.
@@ -614,6 +679,61 @@ mod tests {
         assert_eq!(filter.stages()[0].columns, vec![2]);
         assert!(compile(&filters, &[0, 1, 2]).is_none());
         assert!(compile(&[col("score").gt(random())], &[]).is_none());
+    }
+
+    #[test]
+    fn the_scan_removes_rows_only_when_every_filter_is_plain() {
+        use datafusion::common::exec_err;
+        use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+        use datafusion::prelude::{abs, upper};
+        let schema = schema();
+        let inexact = TableProviderFilterPushDown::Inexact;
+        let unsupported = TableProviderFilterPushDown::Unsupported;
+        let plain = col("name").eq(lit("a"));
+        let built_in = upper(col("kind")).eq(lit("A"));
+        let arithmetic = abs(col("pos")).gt(lit(0u32));
+        // A function a session registered under the name of a built-in one.
+        let own_upper = create_udf(
+            "upper",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|_: &[ColumnarValue]| exec_err!("no value is accepted")),
+        );
+        let overridden = own_upper.call(vec![col("kind")]).eq(lit("A"));
+
+        for (other, removes_rows) in [(built_in, true), (arithmetic, false), (overridden, false)] {
+            // Alone, a filter the scan does not evaluate stays with DataFusion.
+            let alone = classify_filters(&[&other], &schema);
+            assert_eq!(
+                alone[0],
+                if removes_rows {
+                    inexact.clone()
+                } else {
+                    unsupported.clone()
+                },
+                "{other}"
+            );
+            // Next to a plain filter both reach the scan, which then removes rows only
+            // if both are plain.
+            let filters = vec![plain.clone(), other.clone()];
+            assert_eq!(
+                classify_filters(&[&filters[0], &filters[1]], &schema),
+                vec![inexact.clone(), inexact.clone()],
+                "{other}"
+            );
+            let filter = compile(&filters, &[]).unwrap();
+            assert_eq!(filter.removes_rows(), removes_rows, "{other}");
+            assert_eq!(
+                region_filters(&filters, &schema).len(),
+                if removes_rows { 2 } else { 0 }
+            );
+            if !removes_rows {
+                // Only the plain filter is compiled, and nothing is rejected on raw bytes.
+                assert_eq!(filter.predicate_count(), 1, "{other}");
+                assert!(filter.raw_equalities().is_empty(), "{other}");
+            }
+        }
     }
 
     #[test]

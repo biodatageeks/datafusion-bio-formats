@@ -16,7 +16,7 @@ use datafusion_bio_format_core::index_utils::discover_gff_index;
 use datafusion_bio_format_core::line_source::is_local;
 use datafusion_bio_format_core::object_storage::ObjectStorageOptions;
 use datafusion_bio_format_core::pushdown::{
-    IndexedScan, ScanCounters, ScanFilter, ScanSpec, classify_filters,
+    IndexedScan, ScanCounters, ScanFilter, ScanSpec, classify_filters, region_filters,
 };
 use log::debug;
 
@@ -229,7 +229,7 @@ impl TableProvider for GtfTableProvider {
         let (read_path, answered) = match &self.index {
             Some(index) => {
                 let plan = index.plan(
-                    filters,
+                    region_filters(filters, &self.schema),
                     self.coordinate_system_zero_based,
                     state.config().target_partitions(),
                 );
@@ -249,7 +249,10 @@ impl TableProvider for GtfTableProvider {
 
         let filter = ScanFilter::try_new(state, filters, &self.schema, &answered, &decoder)?;
         self.counters.filters_evaluated.store(
-            filter.as_ref().map_or(0, ScanFilter::predicate_count),
+            filter
+                .as_ref()
+                .filter(|filter| filter.removes_rows())
+                .map_or(0, ScanFilter::predicate_count),
             Ordering::Relaxed,
         );
         self.counters

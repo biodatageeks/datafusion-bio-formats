@@ -416,6 +416,21 @@ async fn coordinate_beyond_u32_is_an_error_on_indexed_gtf() -> Result<()> {
         .collect()
         .await?;
     assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 1);
+    // Next to a filter the scan does not evaluate (`abs`) the index selects no region,
+    // and the feature is read: the plain filter still shows the query does not return it.
+    let rows = ctx
+        .sql("SELECT * FROM gtf WHERE chrom = 'chr1' AND \"end\" <= 1000 AND abs(start) > 0")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(rows.iter().map(|batch| batch.num_rows()).sum::<usize>(), 1);
+    let error = ctx
+        .sql("SELECT * FROM gtf WHERE chrom = 'chr1' AND abs(start) > 0")
+        .await?
+        .collect()
+        .await
+        .expect_err("the query returns the feature");
+    assert!(error.to_string().contains("out of range"), "{error}");
     Ok(())
 }
 

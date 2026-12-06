@@ -162,18 +162,21 @@ async fn test_supports_filters_pushdown_unsupported() -> Result<(), Box<dyn std:
     for pushed in &result {
         assert!(matches!(pushed, TableProviderFilterPushDown::Inexact));
     }
-    // Next to a filter that can fail or reads more than the values (a function, a cast
-    // from text), nothing is pushed: the scan would remove rows that filter fails on.
+    // A filter that can fail (a cast from text) is not evaluated by the scan.
     let cast =
         datafusion::prelude::cast(col("source"), datafusion::arrow::datatypes::DataType::Int32)
             .gt(lit(0));
+    let result = table.supports_filters_pushdown(&[&cast])?;
+    assert!(matches!(
+        result[0],
+        TableProviderFilterPushDown::Unsupported
+    ));
+    // Next to a plain predicate both reach the scan. It removes no row with them, and
+    // uses the plain one only to decide a record it cannot emit.
     let result = table.supports_filters_pushdown(&[&is_null, &cast])?;
     assert_eq!(result.len(), 2);
-    for unsupported in &result {
-        assert!(matches!(
-            unsupported,
-            TableProviderFilterPushDown::Unsupported
-        ));
+    for pushed in &result {
+        assert!(matches!(pushed, TableProviderFilterPushDown::Inexact));
     }
 
     Ok(())

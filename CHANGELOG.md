@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - GFF and GTF: a start or end larger than 4,294,967,295 (the limit of the `UInt32`
-  columns) now fails a query on every read path, and only when the query would return
-  that record. Sequential GFF reads used to drop such records silently, GTF reads
+  columns) now fails a query on every read path, unless a filter the scan evaluates
+  shows that the query does not return that record. Sequential GFF reads used to drop such records silently, GTF reads
   failed on them for every query, and indexed GFF reads failed even when another
   filter excluded the record.
 - GFF and GTF: a region query on an indexed file that is split over several partitions
@@ -82,11 +82,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GFF and GTF: `supports_filters_pushdown` now reports `Inexact` for every filter built
   from comparisons, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, a few string functions that
   cannot fail (`upper`, `lower`, `length`, `starts_with`, `ends_with`, `contains`,
-  `trim`) and their `AND`/`OR`/`NOT` combinations on the table's columns (it reported `Unsupported` for `IS NULL`, `OR`,
-  `LIKE` and `NOT IN` before). When a query also filters with anything else (another
-  function, arithmetic, a cast that can fail), none of its filters is pushed and DataFusion
-  filters alone, so that an error such a filter raises is neither hidden nor raised
-  early by the scan.
+  `trim`) and their `AND`/`OR`/`NOT` combinations on the table's columns (it reported
+  `Unsupported` for `IS NULL`, `OR`, `LIKE` and `NOT IN` before). When a query also
+  filters with anything else (another function, a function a session registered under
+  one of these names, arithmetic, a cast that can fail), the scan removes no row and
+  selects no index region: DataFusion filters alone, so that an error such a filter
+  raises is neither hidden nor raised early by the scan. The filters of such a query
+  are still reported `Inexact`; the scan uses the ones it can evaluate only to drop a
+  record whose start or end does not fit its column.
 - GFF and GTF: on an indexed file, filters on `chrom` (equality or `IN`) and on `start`
   are answered by the index and not evaluated again by the scan.
 - GFF and GTF: text is checked for valid UTF-8 only in the columns a query returns. A

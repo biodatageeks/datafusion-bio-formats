@@ -33,5 +33,5 @@ pub use indexed::{IndexedScan, IndexedScanPlan, QueryRegion, ScanRegion};
 pub use lines::{AsyncLineReader, IndexedLines, LineReader, split_tab_fields, trim_line_end};
 pub use numbers::{coordinate_beyond_u32, is_coordinate, parse_u32};
 pub use round::{FieldDecoder, RawRound, Rows, StagedDecoder};
-pub use scan_filter::{FilterStage, ScanFilter, classify_filters};
+pub use scan_filter::{FilterStage, ScanFilter, classify_filters, region_filters};
 pub use stream::{indexed_stream, remote_stream, sequential_stream};

@@ -109,6 +109,8 @@ pub struct ScanSpec<D: StagedDecoder> {
     needed_fields: Vec<usize>,
     /// `(raw field, bytes)` pairs a record must match to enter the round.
     prefilter: Vec<(usize, Vec<u8>)>,
+    /// Whether records go through rounds, where the filter removes rows.
+    filters_rows: bool,
     stages: Vec<StagePlan>,
     output_fields: Vec<FieldPlan>,
     output: Vec<OutputSource>,
@@ -228,6 +230,14 @@ impl<D: StagedDecoder> ScanSpec<D> {
             });
         }
 
+        // Without a filter that removes rows, records are decoded straight into the
+        // output and no stage has decoded a column of theirs. The stages then serve
+        // only the record the scan cannot emit, which never reaches the output.
+        let filters_rows = filter.as_ref().is_some_and(ScanFilter::removes_rows);
+        if !filters_rows {
+            decoded.fill(false);
+        }
+
         // The rest of the projection, decoded for surviving rows only.
         let mut output_fields: Vec<FieldPlan> = Vec::new();
         let mut output = Vec::with_capacity(projection.len());
@@ -272,6 +282,7 @@ impl<D: StagedDecoder> ScanSpec<D> {
         };
 
         Self {
+            filters_rows,
             decoder,
             output_schema,
             filter,
@@ -411,7 +422,7 @@ impl<D: StagedDecoder> RoundDriver<D> {
         self.records += 1;
         {
             let spec = &*self.spec;
-            if spec.filter.is_some() {
+            if spec.filters_rows {
                 // Raw prefilter: a record that differs on a raw-identical equality is
                 // certainly rejected and never enters the round.
                 for (field, literal) in &spec.prefilter {
@@ -432,12 +443,27 @@ impl<D: StagedDecoder> RoundDriver<D> {
                 self.round.push(record, &self.fields, &spec.needed_fields)?;
                 return Ok(self.round.rows() >= self.batch_size);
             }
-            // No filter to evaluate: the record is emitted, so it must be representable;
+            // No filter removes rows: the record is emitted, so it must be representable;
             // then decode straight into the output builders.
             spec.decoder
                 .wide_values(record, &self.fields, &mut self.wide_scratch);
-            if let Some((column, value)) = self.wide_scratch.first() {
-                return Err(spec.decoder.out_of_range(*column, value));
+            if !self.wide_scratch.is_empty() {
+                if spec.filter.is_none() {
+                    let (column, value) = &self.wide_scratch[0];
+                    return Err(spec.decoder.out_of_range(*column, value));
+                }
+                // The filter removes no row here (`ScanFilter::removes_rows`), but it
+                // can show that the query does not return this record. The record goes
+                // through a round of its own, which drops it or fails.
+                for (column, value) in self.wide_scratch.drain(..) {
+                    self.wide.push(WideRow {
+                        row: 0,
+                        column,
+                        value,
+                    });
+                }
+                self.round.push(record, &self.fields, &spec.needed_fields)?;
+                return self.process().map(|()| false);
             }
             for (plan, decoder) in spec.output_fields.iter().zip(&mut self.output_decoders) {
                 let range = &self.fields[plan.raw_field];

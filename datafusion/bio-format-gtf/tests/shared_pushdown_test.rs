@@ -232,6 +232,13 @@ async fn an_index_answers_chromosome_and_start_filters() {
         assert_eq!((returned, scanned, counters.records()), (0, 0, 0), "{path}");
         // Without a filter every chromosome of the index is read.
         assert_eq!(returned_and_scanned(&indexed, "true").await, (10, 10));
+        // Next to a filter the scan does not evaluate (`abs`), the scan removes no row:
+        // the index selects no region and every record is passed on to DataFusion.
+        let (returned, scanned) =
+            returned_and_scanned(&indexed, "chrom = 'chr1' AND abs(start) >= 100").await;
+        assert_eq!((returned, scanned), (5, 10), "{path}");
+        assert_eq!(load(&counters.filters_evaluated), 0, "{path}");
+        assert_eq!(load(&counters.filters_answered), 0, "{path}");
     }
 }
 
@@ -381,6 +388,11 @@ async fn a_coordinate_beyond_u32_fails_only_queries_that_return_its_record() {
                     // rows an earlier stage left, and its record is returned.
                     "SELECT chrom FROM gtf WHERE type <> 'region' AND (\"end\" >= 2000 OR \"gene_id\" = 'x')",
                     "SELECT chrom FROM gtf WHERE strand <> '-' AND (start > 4000000000 OR \"gene_id\" = 'long')",
+                    // Next to a filter the scan does not evaluate (`abs`), a plain
+                    // filter that keeps the record does not save the query.
+                    "SELECT chrom FROM gtf WHERE type = 'region' AND abs(start) > 0",
+                    "SELECT count(*) FROM gtf WHERE \"end\" >= 2000 AND abs(start) > 0",
+                    "SELECT count(*) FROM gtf WHERE abs(start) > 0",
                 ] {
                     let error = count(&ctx, query).await.expect_err(query).to_string();
                     assert!(
@@ -416,6 +428,20 @@ async fn a_coordinate_beyond_u32_fails_only_queries_that_return_its_record() {
                     (
                         "SELECT * FROM gtf WHERE \"gene_id\" IN ('small', 'other', 'x', 'y')",
                         2,
+                    ),
+                    // Next to a filter the scan does not evaluate, a plain filter that
+                    // rejects both records still keeps them from failing the query.
+                    (
+                        "SELECT * FROM gtf WHERE chrom = 'chr2' AND abs(start) > 0",
+                        1,
+                    ),
+                    (
+                        "SELECT * FROM gtf WHERE \"end\" <= 2000 AND abs(start) > 0",
+                        2,
+                    ),
+                    (
+                        "SELECT * FROM gtf WHERE type = 'gene' AND strand = '+' AND abs(start) > 150",
+                        1,
                     ),
                     ("SELECT chrom FROM gtf WHERE score = 0.5", 1),
                 ] {
@@ -911,6 +937,99 @@ async fn an_index_with_a_name_that_is_not_utf8_is_not_used() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_session_function_named_like_a_built_in_is_not_pushed() -> Result<()> {
+    // A session can register its own `upper`. Nothing is known about that function, so
+    // its filter is not evaluated by the scan, and the scan removes no row next to it:
+    // the error DataFusion reports on the full table is reported here as well.
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exon.gtf");
+    std::fs::write(&path, "chr1\tNA\texon\t1\t200\t.\t+\t.\tgene_id \"a\";\n")?;
+    let ctx = SessionContext::new();
+    ctx.register_udf(create_udf(
+        "upper",
+        vec![DataType::Utf8],
+        DataType::Utf8,
+        Volatility::Immutable,
+        Arc::new(|_: &[ColumnarValue]| {
+            datafusion::common::exec_err!("this upper accepts no value")
+        }),
+    ));
+    ctx.register_table(
+        "gtf",
+        Arc::new(provider(path.to_str().unwrap(), None, false)),
+    )?;
+    let all_rows = ctx.table("gtf").await?.collect().await?;
+    ctx.register_table("mat", ctx.read_batches(all_rows)?.into_view())?;
+    for table in ["mat", "gtf"] {
+        let query = format!(
+            "SELECT * FROM {table} WHERE upper(source) = 'OK' AND lower(btrim(type)) = 'gene'"
+        );
+        let error = count(&ctx, &query).await.expect_err(table).to_string();
+        assert!(
+            error.contains("this upper accepts no value"),
+            "{table}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn opening_a_pipe_does_not_block_the_runtime() {
+    // The runtime has one thread, and the writer opens the pipe only after another task
+    // of that runtime has run. An open on the runtime thread would wait for the writer
+    // and keep that task from running, for ever.
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("piped.gtf");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (start_writer, writer_may_start) = channel::<()>();
+    let (done, result) = channel::<usize>();
+    {
+        let fifo = fifo.clone();
+        std::thread::spawn(move || {
+            if writer_may_start.recv().is_ok() {
+                std::fs::write(fifo, "chr1\tNA\texon\t1\t200\t.\t+\t.\tgene_id \"a\";\n").unwrap();
+            }
+        });
+    }
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let rows = runtime.block_on(async {
+            let ctx = SessionContext::new();
+            ctx.register_table(
+                "gtf",
+                Arc::new(provider(fifo.to_str().unwrap(), None, false)),
+            )
+            .unwrap();
+            let other_task = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                start_writer.send(()).unwrap();
+            };
+            let (rows, ()) = tokio::join!(count(&ctx, "SELECT * FROM gtf"), other_task);
+            rows.unwrap()
+        });
+        let _ = done.send(rows);
+    });
+    let rows = result
+        .recv_timeout(Duration::from_secs(20))
+        .expect("opening the pipe blocked the only thread of the runtime");
+    assert_eq!(rows, 1);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pipe_is_read_from_its_first_byte() -> Result<()> {
@@ -945,8 +1064,8 @@ async fn a_pipe_is_read_from_its_first_byte() -> Result<()> {
     Ok(())
 }
 
-/// Whether another task gets to run before a query that returns no rows has read a
-/// file of `records` records.
+/// Whether another task gets to run while a query that returns no rows is part-way
+/// through a file of `records` records.
 async fn another_task_runs_during_a_scan_of(records: usize) -> Result<bool> {
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir()?;
@@ -961,34 +1080,41 @@ async fn another_task_runs_during_a_scan_of(records: usize) -> Result<bool> {
     }
     std::fs::write(&path, text)?;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    ctx.register_table(
-        "gtf",
-        Arc::new(provider(path.to_str().unwrap(), None, false)),
-    )?;
+    let table = provider(path.to_str().unwrap(), None, false);
+    let counters = table.scan_counters();
+    ctx.register_table("gtf", Arc::new(table))?;
     let rows = ctx
         .sql("SELECT * FROM gtf WHERE type LIKE '%missing'")
         .await?;
-    let (done, ran_before_the_end) = (AtomicBool::new(false), AtomicBool::new(false));
+    let done = AtomicBool::new(false);
     let query = async {
         let batches = rows.collect().await;
         done.store(true, Ordering::SeqCst);
         batches
     };
-    let observer =
-        async { ran_before_the_end.store(!done.load(Ordering::SeqCst), Ordering::SeqCst) };
-    // `join!` polls the query first; the observer runs when the query first yields.
-    let (batches, ()) = tokio::join!(query, observer);
+    // The observer runs each time the query yields. Opening the file is one such time,
+    // before a record is read; the others are pauses of the scan itself.
+    let observer = async {
+        let mut part_way = false;
+        while !done.load(Ordering::SeqCst) {
+            let read = counters.records();
+            part_way |= read > 0 && read < records;
+            tokio::task::yield_now().await;
+        }
+        part_way
+    };
+    let (batches, part_way) = tokio::join!(query, observer);
     assert_eq!(
         batches?.iter().map(|batch| batch.num_rows()).sum::<usize>(),
         0
     );
-    Ok(ran_before_the_end.load(Ordering::SeqCst))
+    Ok(part_way)
 }
 
 #[tokio::test]
 async fn a_scan_that_returns_no_rows_still_lets_other_tasks_run() -> Result<()> {
-    // A small file is read in one poll, which shows that nothing else in the query
-    // yields; a large one is not.
+    // A small file is read without a pause, which shows that nothing else in the query
+    // yields between its records; a large one is not.
     assert!(!another_task_runs_during_a_scan_of(100).await?);
     assert!(another_task_runs_during_a_scan_of(200_000).await?);
     Ok(())
