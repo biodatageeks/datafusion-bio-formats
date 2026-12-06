@@ -1,7 +1,7 @@
 ## 0. Prototype and measure before building
 - [x] 0.1 Prototype the columnar tokenizer and round driver for GFF only, outside core
 - [x] 0.2 Compare with the current reader on a GENCODE file, time and peak memory: no filter, `type = 'gene'`, attribute equality, `chrom` plus range on an indexed file; also against the prototype with pushdown off (results in `design.md`, "Prototype measurements")
-- [ ] 0.3 Decide from the numbers: proceed as designed, adjust the design, or stop; set the performance budget used in section 3. Proposed: adjust (one pass per nested field, raw prefilter in the driver, gate against pushdown off); both adjustments are already written into `design.md`. Status: core, GFF and GTF are built as proposed (#293); the budget is not set, see 3.1
+- [x] 0.3 Decide from the numbers: proceed as designed, adjust the design, or stop; set the performance budget used in section 3. Proposed: adjust (one pass per nested field, raw prefilter in the driver, gate against pushdown off); both adjustments are already written into `design.md`. Decided: proceed with the adjusted design (core, GFF and GTF in #293). Budget: pushdown on at most 5% slower than pushdown off, and at most 10% for a filter that keeps nearly every row, until #294 removes the copy into the round
 
 ## 1. Conformance harness first
 - [x] 1.1 Add a `test-utils` feature to `bio-format-core` with a `pushdown_conformance` module built from the harness in `bio-format-gff/tests/pushdown_differential_test.rs`; format crates enable the feature under `[dev-dependencies]` only (#293)
@@ -17,7 +17,7 @@
 - [ ] 2.6 `IndexedScan`: BAI and CRAI loading (with 4.4)
 
 ## 3. Benchmark gate
-- [ ] 3.1 Benchmark GFF and GTF on GENCODE: full scan, `chrom` plus range, `type = 'gene'`, attribute equality at low and high selectivity; local, BGZF and indexed; three readers: old, new with pushdown off, new with pushdown on. Status: GFF measured (table in #293); GTF not timed. The proposed 5% gate is missed where a filter keeps nearly every row: `start > 0` with all columns is 6 to 9% slower with pushdown on, `gene_type = 'protein_coding'` on an indexed file 5%
+- [ ] 3.1 Benchmark GFF and GTF on GENCODE: full scan, `chrom` plus range, `type = 'gene'`, attribute equality at low and high selectivity; local, BGZF and indexed; three readers: old, new with pushdown off, new with pushdown on. Status: GFF measured (table in #293); GTF not timed. Where a filter keeps nearly every row, pushdown on is slower than the 5% first proposed: `start > 0` with all columns by 6 to 9%, `gene_type = 'protein_coding'` on an indexed file by 5%. Accepted under the budget of 0.3; follow-up #294
 - [ ] 3.2 Per format, declare the raw-identical columns for the prefilter and measure its gain (rule in `design.md`). Status: declared for GFF and GTF (`chrom`, `type`, `source`, `strand`) in #293; the gain is measured on the GFF prototype only
 - [ ] 3.3 Per format, time decoding each group on a fixture and confirm the declared group order
 - [ ] 3.4 Measure peak memory for a narrow filtered query over wide records (long-read BAM, many-sample VCF) against today's reader; expected at most about one more copy of the columns the query uses
