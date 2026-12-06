@@ -89,7 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selects no index region: DataFusion filters alone, so that an error such a filter
   raises is neither hidden nor raised early by the scan. The filters of such a query
   are still reported `Inexact`; the scan uses the ones it can evaluate only to drop a
-  record whose start or end does not fit its column.
+  record whose start or end does not fit its column. This covers the filters DataFusion
+  shows the table: it keeps a volatile filter (one that calls `random()`, for example)
+  to itself, so the scan cannot take such a filter into account.
 - GFF and GTF: on an indexed file, filters on `chrom` (equality or `IN`) and on `start`
   are answered by the index and not evaluated again by the scan.
 - GFF and GTF: text is checked for valid UTF-8 only in the columns a query returns. A

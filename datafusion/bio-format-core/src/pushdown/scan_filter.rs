@@ -177,6 +177,11 @@ fn is_plain_predicate(expr: &Expr, schema: &DFSchema) -> bool {
 /// (a coordinate its column cannot hold): such a record fails the query unless a plain
 /// filter shows the query does not return it. See [`ScanFilter::removes_rows`].
 ///
+/// All of this holds for the filters DataFusion shows the table. It keeps a volatile
+/// filter (one that calls `random()`, for example) to itself and does not pass it to
+/// `supports_filters_pushdown`, so `filters` may not be every filter of the query, and
+/// the scan can remove a row on which such a filter would have failed.
+///
 /// `Exact` is never declared: DataFusion keeps its own filter above the scan, which is
 /// what allows the scan to skip a predicate it could not compile or that an index
 /// already answers.
