@@ -95,7 +95,9 @@ impl IndexedScan {
     /// Loads an index: a `.csi` file as CSI, anything else as tabix.
     ///
     /// An index without reference sequence names (a CSI may omit them) cannot resolve a
-    /// chromosome, so it is reported as unusable and the caller reads sequentially.
+    /// chromosome, so it is reported as unusable and the caller reads sequentially. So
+    /// is an index with a name that is not UTF-8: a filter cannot name that chromosome,
+    /// and a lossy copy of the name would not match the bytes of its records.
     pub fn open(index_path: &str) -> io::Result<Self> {
         let index = if index_path.ends_with(".csi") {
             Index::Csi(noodles_csi::fs::read(index_path)?)
@@ -106,15 +108,21 @@ impl IndexedScan {
             Index::Tabix(index) => (index.header(), index.min_shift(), index.depth()),
             Index::Csi(index) => (index.header(), index.min_shift(), index.depth()),
         };
-        let contigs: Vec<String> = header
-            .map(|header| {
-                header
-                    .reference_sequence_names()
-                    .iter()
-                    .map(|name| name.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut contigs: Vec<String> = Vec::new();
+        if let Some(header) = header {
+            for name in header.reference_sequence_names() {
+                let bytes: &[u8] = name.as_ref();
+                match std::str::from_utf8(bytes) {
+                    Ok(name) => contigs.push(name.to_string()),
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "index has a reference sequence name that is not UTF-8",
+                        ));
+                    }
+                }
+            }
+        }
         if contigs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -247,17 +255,23 @@ impl IndexedScan {
     fn normalize(&self, queries: Vec<QueryRegion>) -> Vec<QueryRegion> {
         type Ranges = Vec<(u64, Option<u64>)>;
         let mut by_chrom: Vec<(String, Ranges)> = Vec::new();
+        // Position in `by_chrom` of each reference sequence seen, so that an unfiltered
+        // scan of an assembly with many contigs groups its queries in linear time.
+        let mut group_of: HashMap<usize, usize> = HashMap::new();
         for query in queries {
-            if !self.contig_ids.contains_key(&query.chrom) {
+            let Some(&contig) = self.contig_ids.get(&query.chrom) else {
                 continue; // unknown chromosome: zero rows, not an error
-            }
+            };
             let range = (query.start.unwrap_or(0), query.end);
             if range.1.is_some_and(|end| end < range.0.max(1)) {
                 continue; // no position satisfies the range
             }
-            match by_chrom.iter_mut().find(|(chrom, _)| *chrom == query.chrom) {
-                Some((_, ranges)) => ranges.push(range),
-                None => by_chrom.push((query.chrom, vec![range])),
+            match group_of.get(&contig) {
+                Some(&group) => by_chrom[group].1.push(range),
+                None => {
+                    group_of.insert(contig, by_chrom.len());
+                    by_chrom.push((query.chrom, vec![range]));
+                }
             }
         }
         let mut normalized = Vec::new();
@@ -363,6 +377,9 @@ impl IndexedScan {
 /// (an index query returns records of the requested chromosomes only). A bound on `end`
 /// narrows the query but is not implied by it: the index returns records that overlap a
 /// region. It is never answered.
+///
+/// Nothing is answered without a chromosome filter: no region is queried then, the
+/// file is read whole, and the scan has to evaluate the `start` bounds itself.
 fn answered_filters(filters: &[Expr], zero_based: bool) -> Vec<usize> {
     let reads_only = |conjunct: &Expr, name: &str| {
         let columns = conjunct.column_refs();

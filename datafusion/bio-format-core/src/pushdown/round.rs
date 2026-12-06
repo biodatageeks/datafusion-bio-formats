@@ -62,12 +62,18 @@ impl RawRound {
     #[inline]
     pub fn push(&mut self, record: &[u8], fields: &[Range<usize>], needed: &[usize]) -> Result<()> {
         debug_assert_eq!(needed.len(), self.slots);
+        let (data_len, ends_len) = (self.data.len(), self.ends.len());
         for &field in needed {
             let range = &fields[field];
             self.data.extend_from_slice(&record[range.start..range.end]);
+            // Truncates only when the check below fails, which removes the record.
             self.ends.push(self.data.len() as u32);
         }
+        // Offsets are `u32`: the data of a round may not pass `u32::MAX` bytes. Checked
+        // once per record, after the copy, to keep the loop above free of branches.
         if self.data.len() > u32::MAX as usize {
+            self.data.truncate(data_len);
+            self.ends.truncate(ends_len);
             return Err(DataFusionError::Execution(
                 "a round of records exceeds 4 GiB of raw field data; lower the batch size"
                     .to_string(),

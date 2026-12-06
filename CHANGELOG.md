@@ -79,16 +79,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on a GFF takes 0.7 s instead of 6.0 s, `SELECT *` with three attribute columns 3.4 s
   instead of 17 s, `WHERE type = 'gene'` 0.7 s instead of 5.9 s, and one chromosome of
   an indexed file 0.44 s instead of 2.0 s.
-- GFF and GTF: `supports_filters_pushdown` now reports `Inexact` for every filter that
-  DataFusion can compile on the table's columns (including `IS NULL`, `OR`, `LIKE`,
-  `NOT IN` and filters on the nested `attributes` column) and `Unsupported` for the
-  rest. It reported `Unsupported` for most of these before.
+- GFF and GTF: `supports_filters_pushdown` now reports `Inexact` for every filter built
+  from comparisons, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, a few string functions that
+  cannot fail (`upper`, `lower`, `length`, `starts_with`, `ends_with`, `contains`,
+  `trim`) and their `AND`/`OR`/`NOT` combinations on the table's columns (it reported `Unsupported` for `IS NULL`, `OR`,
+  `LIKE` and `NOT IN` before). When a query also filters with anything else (another
+  function, arithmetic, a cast that can fail), none of its filters is pushed and DataFusion
+  filters alone, so that an error such a filter raises is neither hidden nor raised
+  early by the scan.
 - GFF and GTF: on an indexed file, filters on `chrom` (equality or `IN`) and on `start`
   are answered by the index and not evaluated again by the scan.
 - GFF and GTF: text is checked for valid UTF-8 only in the columns a query returns. A
   file with an invalid byte in a column the query does not read used to fail.
 - GFF and GTF: an indexed scan whose filters select no region (a chromosome the index
   does not list, or an empty range) is planned as an empty scan and opens no file.
+- GTF: the compression of a local file is detected from its first bytes, as for GFF. A
+  file was read as plain text unless its name ended in `.gz` or `.gzip`.
 - Local FASTQ files read as one partition are decoded synchronously, by the
   same batch loop as the parallel BGZF and byte-range strategies, instead of
   through a per-record async stream. This covers plain gzip (now decompressed

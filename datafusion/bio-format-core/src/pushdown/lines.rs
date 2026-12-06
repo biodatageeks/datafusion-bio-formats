@@ -5,12 +5,12 @@
 //! `String` is allocated per record, for sequential input and for index query results
 //! alike.
 
-use crate::line_source::{LineSource, local_path, open_lines, resolve_compression};
+use crate::line_source::{LineSource, local_path, open_lines};
 use crate::object_storage::{CompressionType, ObjectStorageOptions};
 use noodles_bgzf as bgzf;
 use noodles_csi::binning_index::index::reference_sequence::bin::Chunk;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
 use tokio::io::AsyncBufReadExt;
 
@@ -86,10 +86,16 @@ where
 /// The decompressed byte stream of a local file.
 #[allow(clippy::large_enum_variant)]
 enum Source {
-    Plain(BufReader<File>),
-    Gzip(BufReader<flate2::read::MultiGzDecoder<File>>),
-    Bgzf(bgzf::io::Reader<File>),
+    Plain(BufReader<Input>),
+    Gzip(BufReader<flate2::read::MultiGzDecoder<Input>>),
+    Bgzf(bgzf::io::Reader<Input>),
 }
+
+/// A local file behind the bytes that were read from it to detect its compression.
+type Input = io::Chain<io::Cursor<Vec<u8>>, File>;
+
+/// Bytes [`CompressionType::from_header`] looks at.
+const HEADER_LEN: u64 = 18;
 
 /// Sequential lines of a local plain, gzip (multi-member) or BGZF file.
 pub struct LineReader {
@@ -101,9 +107,20 @@ pub struct LineReader {
 impl LineReader {
     /// Opens a local file. The compression is the one given in `options`, or detected
     /// from the first bytes of the file.
+    ///
+    /// The file is opened once, and the bytes read for the detection are read again
+    /// first: a pipe (`/dev/stdin`, a FIFO) cannot be opened or read a second time.
     pub async fn open(path: &str, options: &ObjectStorageOptions) -> io::Result<Self> {
-        let compression = resolve_compression(path, options).await?;
-        let file = File::open(local_path(path))?;
+        let mut file = File::open(local_path(path))?;
+        let mut header = Vec::new();
+        let compression = match &options.compression_type {
+            Some(given) if *given != CompressionType::AUTO => given.clone(),
+            _ => {
+                (&mut file).take(HEADER_LEN).read_to_end(&mut header)?;
+                CompressionType::from_header(&header)
+            }
+        };
+        let file: Input = io::Cursor::new(header).chain(file);
         let source = match compression {
             CompressionType::NONE => Source::Plain(BufReader::with_capacity(BUFFER_CAPACITY, file)),
             CompressionType::GZIP => Source::Gzip(BufReader::with_capacity(

@@ -10,7 +10,8 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, Schema};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion_bio_format_core::pushdown::{
-    FieldDecoder, RawRound, Rows, StagedDecoder, split_tab_fields, trim_line_end,
+    FieldDecoder, RawRound, Rows, StagedDecoder, coordinate_beyond_u32, is_coordinate, parse_u32,
+    split_tab_fields, trim_line_end,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -25,6 +26,10 @@ const SCORE: usize = 5;
 const STRAND: usize = 6;
 const PHASE: usize = 7;
 const ATTRIBUTES: usize = 8;
+
+/// Table columns of the coordinates: the schema starts with `chrom`, `start`, `end`.
+const START_COLUMN: usize = 1;
+const END_COLUMN: usize = 2;
 
 /// What a table column is decoded from.
 #[derive(Clone, Debug)]
@@ -182,14 +187,12 @@ impl StagedDecoder for GffDecoder {
     ) {
         // Nine digits always fit a `u32`.
         if fields[START].len() > 9 || fields[END].len() > 9 {
-            for (column, field, shift) in [(1, START, u64::from(self.zero_based)), (2, END, 0)] {
-                let value = std::str::from_utf8(&record[fields[field].start..fields[field].end])
-                    .ok()
-                    .and_then(|text| text.parse::<u64>().ok())
-                    .map(|value| value.saturating_sub(shift));
-                if let Some(value) = value
-                    && value > u64::from(u32::MAX)
-                {
+            for (column, field, shift) in [
+                (START_COLUMN, START, u64::from(self.zero_based)),
+                (END_COLUMN, END, 0),
+            ] {
+                let bytes = &record[fields[field].start..fields[field].end];
+                if let Some(value) = coordinate_beyond_u32(bytes, shift) {
                     wide.push((column, ScalarValue::UInt64(Some(value))));
                 }
             }
@@ -236,39 +239,6 @@ impl StagedDecoder for GffDecoder {
     }
 }
 
-/// Whether `str::parse::<u64>` accepts the bytes: the test of a start or end field. A
-/// value past `u32::MAX` is a coordinate too; the scan fails if such a record is emitted.
-///
-/// Every record passes through here, so the usual case (up to sixteen digits, with
-/// sixteen bytes of line to load) is tested on one 128-bit word, without a branch that
-/// depends on the number of digits.
-#[inline(always)]
-fn is_coordinate(line: &[u8], field: &Range<usize>) -> bool {
-    const ZEROS: u128 = u128::from_le_bytes([b'0'; 16]);
-    const HIGH: u128 = u128::from_le_bytes([0xf0; 16]);
-    const SIX: u128 = u128::from_le_bytes([6; 16]);
-    let len = field.end - field.start;
-    if let Some(bytes) = line.get(field.start..field.start + 16)
-        && (1..=16).contains(&len)
-    {
-        let word = u128::from_le_bytes(bytes.try_into().expect("sixteen bytes"));
-        // Keep the field's bytes and read every byte after it as the digit zero.
-        let mask = u128::MAX >> (8 * (16 - len));
-        let word = (word & mask) | (ZEROS & !mask);
-        // A digit has the high half 3, and still has it after adding six.
-        if word & HIGH == ZEROS && word.wrapping_add(SIX) & HIGH == ZEROS {
-            return true;
-        }
-    }
-    parses_as_u64(&line[field.start..field.end])
-}
-
-/// `str::parse::<u64>` on bytes, for the fields the fast test does not settle.
-#[inline(never)]
-fn parses_as_u64(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| text.parse::<u64>().is_ok())
-}
-
 /// Whether the bytes are a score: `.` or what `str::parse::<f32>` accepts.
 #[inline(always)]
 fn is_score(bytes: &[u8]) -> bool {
@@ -279,23 +249,6 @@ fn is_score(bytes: &[u8]) -> bool {
 #[inline(never)]
 fn parses_as_f32(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok_and(|text| text.parse::<f32>().is_ok())
-}
-
-/// `str::parse::<u32>` on bytes, with a fast path for plain digits.
-#[inline]
-fn parse_u32(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() || bytes.len() > 9 {
-        return std::str::from_utf8(bytes).ok()?.parse().ok();
-    }
-    let mut value = 0u32;
-    for &byte in bytes {
-        let digit = byte.wrapping_sub(b'0');
-        if digit > 9 {
-            return std::str::from_utf8(bytes).ok()?.parse().ok();
-        }
-        value = value * 10 + u32::from(digit);
-    }
-    Some(value)
 }
 
 /// Builder of `start` or `end`.
@@ -671,72 +624,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_u32_like_str_parse() {
-        for text in [
-            "0",
-            "1",
-            "007",
-            "+5",
-            "4294967295",
-            "4294967296",
-            "",
-            "-1",
-            "1 ",
-            "12a",
-            "999999999",
-            "1000000000",
-        ] {
-            assert_eq!(
-                parse_u32(text.as_bytes()),
-                text.parse::<u32>().ok(),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
     fn attribute_values_match_the_helper() {
         for value in ["plain", "\"quoted\"", "a%3Bb", "\"", "%", "100%25", ""] {
             let mut builder = BinaryBuilder::new();
             append_attribute_value(&mut builder, value.as_bytes()).unwrap();
             let array = builder.finish();
             assert_eq!(array.value(0), decode_attribute_value(value).as_bytes());
-        }
-    }
-
-    #[test]
-    fn a_coordinate_is_what_parses_as_u64() {
-        let tail = "\t.\t+\t.\tID=a;Name=b;note=long enough";
-        for (text, expected) in [
-            ("0", true),
-            ("7", true),
-            ("123456789", true),
-            ("1234567890123456", true),
-            ("12345678901234567", true),
-            ("18446744073709551615", true),
-            ("18446744073709551616", false),
-            ("+5", true),
-            ("", false),
-            ("-5", false),
-            ("12a4", false),
-            ("1:", false),
-            ("1/", false),
-            ("1 ", false),
-            ("\u{0661}", false),
-        ] {
-            assert_eq!(
-                text.parse::<u64>().is_ok(),
-                expected,
-                "reference for {text:?}"
-            );
-            // Once with a long line behind the field, once with the field at its end.
-            for line in [format!("{text}{tail}"), text.to_string()] {
-                assert_eq!(
-                    is_coordinate(line.as_bytes(), &(0..text.len())),
-                    expected,
-                    "{line:?}"
-                );
-            }
         }
     }
 

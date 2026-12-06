@@ -9,7 +9,8 @@ use datafusion::arrow::buffer::OffsetBuffer;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Fields, Schema};
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion_bio_format_core::pushdown::{
-    FieldDecoder, RawRound, Rows, StagedDecoder, split_tab_fields,
+    FieldDecoder, RawRound, Rows, StagedDecoder, coordinate_beyond_u32, is_coordinate, parse_u32,
+    split_tab_fields,
 };
 use std::io::Write;
 use std::ops::Range;
@@ -25,6 +26,10 @@ const SCORE: usize = 5;
 const STRAND: usize = 6;
 const FRAME: usize = 7;
 const ATTRIBUTES: usize = 8;
+
+/// Table columns of the coordinates: the schema starts with `chrom`, `start`, `end`.
+const START_COLUMN: usize = 1;
+const END_COLUMN: usize = 2;
 
 /// What a table column is decoded from.
 #[derive(Clone, Debug)]
@@ -195,8 +200,8 @@ impl StagedDecoder for GtfDecoder {
         // Checked here, for every query alike, so that the outcome does not depend on
         // the columns a query reads.
         for (field, name) in [(START, "start"), (END, "end")] {
-            let bytes = &line[fields[field].start..fields[field].end];
-            if !is_coordinate(bytes) {
+            if !is_coordinate(line, &fields[field]) {
+                let bytes = &line[fields[field].start..fields[field].end];
                 return Err(invalid_position(name, bytes));
             }
         }
@@ -212,14 +217,12 @@ impl StagedDecoder for GtfDecoder {
     ) {
         // Nine digits always fit a `u32`.
         if fields[START].len() > 9 || fields[END].len() > 9 {
-            for (column, field, shift) in [(1, START, u64::from(self.zero_based)), (2, END, 0)] {
-                let value = std::str::from_utf8(&record[fields[field].start..fields[field].end])
-                    .ok()
-                    .and_then(|text| text.parse::<u64>().ok())
-                    .map(|value| value.saturating_sub(shift));
-                if let Some(value) = value
-                    && value > u64::from(u32::MAX)
-                {
+            for (column, field, shift) in [
+                (START_COLUMN, START, u64::from(self.zero_based)),
+                (END_COLUMN, END, 0),
+            ] {
+                let bytes = &record[fields[field].start..fields[field].end];
+                if let Some(value) = coordinate_beyond_u32(bytes, shift) {
                     wide.push((column, ScalarValue::UInt64(Some(value))));
                 }
             }
@@ -264,33 +267,6 @@ impl StagedDecoder for GtfDecoder {
                 .and_then(|text| text.parse().ok()),
         )
     }
-}
-
-/// Whether `str::parse::<u64>` accepts the bytes: the test of a start or end field. A
-/// value past `u32::MAX` is a coordinate too; the scan fails if such a record is emitted.
-#[inline]
-fn is_coordinate(bytes: &[u8]) -> bool {
-    if !bytes.is_empty() && bytes.len() <= 19 && bytes.iter().all(u8::is_ascii_digit) {
-        return true;
-    }
-    std::str::from_utf8(bytes).is_ok_and(|text| text.parse::<u64>().is_ok())
-}
-
-/// `str::parse::<u32>` on bytes, with a fast path for plain digits.
-#[inline]
-fn parse_u32(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() || bytes.len() > 9 {
-        return std::str::from_utf8(bytes).ok()?.parse().ok();
-    }
-    let mut value = 0u32;
-    for &byte in bytes {
-        let digit = byte.wrapping_sub(b'0');
-        if digit > 9 {
-            return std::str::from_utf8(bytes).ok()?.parse().ok();
-        }
-        value = value * 10 + u32::from(digit);
-    }
-    Some(value)
 }
 
 /// Builder of `start` or `end`.
@@ -754,38 +730,6 @@ mod tests {
         "gene_id \"\u{e9}t\u{e9}\"; \u{e9} \u{e9}; tag \u{e9}",
         "tag \"one\"; gene_id \"G\"; tag \"two\"; level 1; tag \"three\"\r",
     ];
-
-    #[test]
-    fn parses_u32_like_str_parse() {
-        for text in [
-            "0",
-            "1",
-            "007",
-            "+5",
-            "4294967295",
-            "4294967296",
-            "",
-            "-1",
-            "1 ",
-            "12a",
-            "999999999",
-            "1000000000",
-        ] {
-            assert_eq!(
-                parse_u32(text.as_bytes()),
-                text.parse::<u32>().ok(),
-                "{text}"
-            );
-            assert_eq!(
-                is_coordinate(text.as_bytes()),
-                text.parse::<u64>().is_ok(),
-                "{text}"
-            );
-        }
-        assert!(is_coordinate(b"18446744073709551615"));
-        assert!(!is_coordinate(b"18446744073709551616"));
-        assert!(!is_coordinate(b"\xff"));
-    }
 
     #[test]
     fn trims_like_str_trim() {

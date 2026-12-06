@@ -127,6 +127,10 @@ async fn sql_predicates_match_post_scan() -> Result<()> {
         "chrom = 'chr1' AND \"end\" < 1",
         "start <= 0",
         "\"end\" < 1",
+        // A column read by two filter stages is decoded once.
+        "start >= 50 AND (start <= 300 OR \"Note\" = 'a,b')",
+        "type <> 'gene' AND (type = 'exon' OR \"ID\" = 'c1') AND score > 0.4",
+        "chrom = 'chr1' AND \"end\" > 200 AND (\"end\" < 5000 OR \"Name\" IS NOT NULL)",
     ];
     let mut report = Report::default();
     for path in [EDGE_CASES_PLAIN, EDGE_CASES_INDEXED] {
@@ -272,6 +276,117 @@ async fn out_of_range_end_fails_only_queries_that_can_return_it() -> Result<()> 
                 .expect_err(predicate);
             assert!(error.to_string().contains("out of range"), "{error}");
         }
+    }
+    Ok(())
+}
+
+/// Partitions of an unfiltered scan at four target partitions: one when the file is read
+/// sequentially, several when its three chromosomes are read through an index.
+async fn scan_partitions(
+    factory: &(dyn Fn(&ScanSetup) -> Result<Arc<dyn TableProvider>> + Sync),
+) -> Result<usize> {
+    let setup = ScanSetup {
+        target_partitions: 4,
+        raw_prefilter: true,
+    };
+    let ctx = register(factory, setup).await?;
+    let plan = ctx.table(SCAN_TABLE).await?.create_physical_plan().await?;
+    Ok(plan.output_partitioning().partition_count())
+}
+
+#[tokio::test]
+async fn csi_without_contig_dictionary_matches_post_scan() -> Result<()> {
+    // The CSI holds the bins but no chromosome names, so the file is read sequentially.
+    let path = "tests/fixtures/multi_chrom_no_dictionary.gff3.gz";
+    assert_eq!(scan_partitions(&gff(path, Some(&["ID"]), false)).await?, 1);
+    check_file(path, &["ID"], &[1], 3).await?.assert_clean();
+    Ok(())
+}
+
+/// A copy of the multi-chromosome fixture in `dir`, next to the given index files.
+/// `None` copies the index of the fixture, `Some(bytes)` writes those bytes instead.
+fn copy_with_indexes(dir: &std::path::Path, indexes: &[(&str, Option<&[u8]>)]) -> String {
+    let data = dir.join("multi_chrom.gff3.gz");
+    std::fs::copy(MULTI_CHROM_INDEXED, &data).unwrap();
+    for (suffix, bytes) in indexes {
+        let target = dir.join(format!("multi_chrom.gff3.gz.{suffix}"));
+        match (bytes, *suffix) {
+            (Some(bytes), _) => std::fs::write(target, bytes).unwrap(),
+            (None, "csi") => {
+                // The CSI of the same data is kept next to its own copy of the file.
+                std::fs::copy("tests/fixtures/multi_chrom_csi.gff3.gz.csi", target).unwrap();
+            }
+            (None, _) => {
+                std::fs::copy(format!("{MULTI_CHROM_INDEXED}.{suffix}"), target).unwrap();
+            }
+        }
+    }
+    data.to_string_lossy().into_owned()
+}
+
+fn gff_at(path: String) -> impl Fn(&ScanSetup) -> Result<Arc<dyn TableProvider>> + Sync {
+    move |setup: &ScanSetup| {
+        let provider = GffTableProvider::new(
+            path.clone(),
+            Some(vec!["ID".to_string(), "gene_name".to_string()]),
+            Some(Default::default()),
+            false,
+        )?;
+        Ok(configure(provider, setup))
+    }
+}
+
+#[tokio::test]
+async fn the_tbi_is_read_when_the_csi_next_to_it_is_unreadable() -> Result<()> {
+    // Index discovery prefers the TBI: were the CSI opened, the scan would fall back to
+    // one sequential partition.
+    let dir = tempfile::tempdir()?;
+    let path = copy_with_indexes(dir.path(), &[("tbi", None), ("csi", Some(b"not an index"))]);
+    assert!(scan_partitions(&gff_at(path)).await? > 1);
+    // Both indexes readable: the scan is indexed and returns the rows of the file.
+    let dir = tempfile::tempdir()?;
+    let path = copy_with_indexes(dir.path(), &[("tbi", None), ("csi", None)]);
+    assert!(scan_partitions(&gff_at(path)).await? > 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_index_falls_back_to_a_sequential_read() -> Result<()> {
+    let predicates = [
+        "chrom = 'chr1'",
+        "chrom = 'chr1' AND start BETWEEN 999 AND 3500",
+        "chrom IN ('chr2', 'chrX', 'nope')",
+        "chrom = 'nope'",
+        "type = 'exon' AND strand = '-'",
+    ];
+    let indexed = register(
+        &gff_at(MULTI_CHROM_INDEXED.to_string()),
+        ScanSetup {
+            target_partitions: 4,
+            raw_prefilter: true,
+        },
+    )
+    .await?;
+    let expected = indexed.table(SCAN_TABLE).await?.count().await?;
+    assert!(expected > 0);
+    for suffix in ["tbi", "csi"] {
+        let dir = tempfile::tempdir()?;
+        let path = copy_with_indexes(dir.path(), &[(suffix, Some(b"not an index"))]);
+        let factory = gff_at(path);
+        assert_eq!(scan_partitions(&factory).await?, 1, "{suffix}");
+        let setup = ScanSetup {
+            target_partitions: 4,
+            raw_prefilter: true,
+        };
+        let ctx = register(&factory, setup).await?;
+        assert_eq!(
+            ctx.table(SCAN_TABLE).await?.count().await?,
+            expected,
+            "{suffix}"
+        );
+        check_sql_predicates(suffix, &factory, 4, &predicates)
+            .await?
+            .assert_clean();
     }
     Ok(())
 }

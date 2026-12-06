@@ -145,22 +145,36 @@ async fn test_supports_filters_pushdown_unsupported() -> Result<(), Box<dyn std:
     let volatile = col("score").gt(datafusion::prelude::random());
     let unknown_column = col("no_such_column").eq(lit("x"));
     let no_column = lit(true);
-    // Everything DataFusion can compile on the table's columns is evaluated in the scan.
+    for filter in [&volatile, &unknown_column, &no_column] {
+        let result = table.supports_filters_pushdown(&[filter])?;
+        assert!(matches!(
+            result[0],
+            TableProviderFilterPushDown::Unsupported
+        ));
+    }
+    // A predicate that cannot fail is evaluated in the scan.
     let is_null = Expr::IsNull(Box::new(col("chrom")));
-    let filters = vec![&volatile, &unknown_column, &no_column, &is_null];
-
-    let pushdown_result = table.supports_filters_pushdown(&filters)?;
-    assert_eq!(pushdown_result.len(), 4);
-    for unsupported in &pushdown_result[..3] {
+    let result = table.supports_filters_pushdown(&[&is_null])?;
+    assert!(matches!(result[0], TableProviderFilterPushDown::Inexact));
+    // So is a function that cannot fail, alone or next to another plain predicate.
+    let upper = datafusion::prelude::upper(col("type")).eq(lit("GENE"));
+    let result = table.supports_filters_pushdown(&[&is_null, &upper])?;
+    for pushed in &result {
+        assert!(matches!(pushed, TableProviderFilterPushDown::Inexact));
+    }
+    // Next to a filter that can fail or reads more than the values (a function, a cast
+    // from text), nothing is pushed: the scan would remove rows that filter fails on.
+    let cast =
+        datafusion::prelude::cast(col("source"), datafusion::arrow::datatypes::DataType::Int32)
+            .gt(lit(0));
+    let result = table.supports_filters_pushdown(&[&is_null, &cast])?;
+    assert_eq!(result.len(), 2);
+    for unsupported in &result {
         assert!(matches!(
             unsupported,
             TableProviderFilterPushDown::Unsupported
         ));
     }
-    assert!(matches!(
-        pushdown_result[3],
-        TableProviderFilterPushDown::Inexact
-    ));
 
     Ok(())
 }

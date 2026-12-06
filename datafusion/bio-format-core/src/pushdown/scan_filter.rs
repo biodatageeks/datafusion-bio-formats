@@ -33,6 +33,10 @@ fn scan_columns(predicate: &Expr, schema: &Schema) -> Option<BTreeSet<usize>> {
 }
 
 /// Compiles a predicate without a session, as a check that DataFusion can evaluate it.
+///
+/// A function that exists only in a session (a UDF) does not compile here, so a filter
+/// that calls one is `Unsupported` and stays above the scan. The scan compiles the same
+/// predicates again with the session; planning a query pays for both.
 fn compiles(predicate: &Expr, schema: &SchemaRef) -> bool {
     let Ok(df_schema) = DFSchema::try_from(Arc::clone(schema)) else {
         return false;
@@ -52,19 +56,131 @@ fn compiles(predicate: &Expr, schema: &SchemaRef) -> bool {
     .is_ok()
 }
 
+/// Functions that are pushed like a comparison: they accept every value of their
+/// argument types, never fail, are not volatile and read nothing but their arguments.
+const SAFE_FUNCTIONS: [&str; 13] = [
+    "upper",
+    "lower",
+    "length",
+    "char_length",
+    "character_length",
+    "octet_length",
+    "starts_with",
+    "ends_with",
+    "contains",
+    "trim",
+    "btrim",
+    "ltrim",
+    "rtrim",
+];
+
+/// Whether evaluating the expression can neither fail nor depend on anything but the
+/// values of the columns: comparisons, `IN`, `BETWEEN`, `LIKE`, null and truth tests,
+/// their `AND`/`OR`/`NOT` combinations, casts that every value passes, and the
+/// functions of [`SAFE_FUNCTIONS`].
+///
+/// Any other function, arithmetic or a cast from text is none of these. A cast can fail on a
+/// row another conjunct rejects, and DataFusion decides by its own evaluation order
+/// whether the query fails; a function can read the schema (`arrow_field`), which the
+/// scan does not reproduce while it filters.
+fn is_plain_predicate(expr: &Expr, schema: &DFSchema) -> bool {
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::{Between, BinaryExpr, Cast, ExprSchemable, Like};
+    let plain = |expr: &Expr| is_plain_predicate(expr, schema);
+    match expr {
+        Expr::Column(_) | Expr::Literal(..) => true,
+        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+            matches!(
+                op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::And
+                    | Operator::Or
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+            ) && plain(left)
+                && plain(right)
+        }
+        Expr::Not(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsNotUnknown(inner) => plain(inner),
+        Expr::Between(Between {
+            expr, low, high, ..
+        }) => plain(expr) && plain(low) && plain(high),
+        Expr::InList(in_list) => plain(&in_list.expr) && in_list.list.iter().all(plain),
+        Expr::Like(Like { expr, pattern, .. }) => {
+            plain(expr) && matches!(pattern.as_ref(), Expr::Literal(..))
+        }
+        Expr::Cast(Cast { expr, field }) => {
+            let Ok(from) = expr.get_type(schema) else {
+                return false;
+            };
+            let to = field.data_type();
+            let small_integer = matches!(
+                from,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+            );
+            let widens = from == *to
+                || matches!(
+                    to,
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                )
+                || (small_integer
+                    && matches!(to, DataType::Int64 | DataType::Float32 | DataType::Float64))
+                || (from == DataType::Float32 && *to == DataType::Float64);
+            widens && plain(expr)
+        }
+        Expr::ScalarFunction(function) => {
+            SAFE_FUNCTIONS.contains(&function.name()) && function.args.iter().all(plain)
+        }
+        _ => false,
+    }
+}
+
 /// The one implementation of `TableProvider::supports_filters_pushdown`.
 ///
-/// A filter is `Inexact` when the scan can evaluate it: it is not volatile, reads only
-/// columns of `schema`, and DataFusion can compile it. Everything else is `Unsupported`.
+/// A filter is `Inexact` when the scan can evaluate it: it reads only columns of
+/// `schema`, DataFusion can compile it, and it is a plain predicate: one that cannot
+/// fail and reads only the values of its columns (comparisons, `IN`, `BETWEEN`, `LIKE`,
+/// null tests, a list of string functions, widening casts and their combinations).
+/// Everything else is `Unsupported`.
+///
+/// If one filter of the query is not a plain predicate, none is pushed. The scan would
+/// otherwise remove rows on which that filter fails, and hide an error DataFusion
+/// reports on the full table.
+///
 /// `Exact` is never declared: DataFusion keeps its own filter above the scan, which is
 /// what allows the scan to skip a predicate it could not compile or that an index
 /// already answers.
 pub fn classify_filters(filters: &[&Expr], schema: &SchemaRef) -> Vec<TableProviderFilterPushDown> {
+    let filters: Vec<Expr> = filters
+        .iter()
+        .map(|filter| unnormalize_col((*filter).clone()))
+        .collect();
+    let all_plain = DFSchema::try_from(Arc::clone(schema)).is_ok_and(|df_schema| {
+        filters
+            .iter()
+            .all(|filter| is_plain_predicate(filter, &df_schema))
+    });
     filters
         .iter()
         .map(|filter| {
-            let filter = unnormalize_col((*filter).clone());
-            if scan_columns(&filter, schema).is_some() && compiles(&filter, schema) {
+            if all_plain && scan_columns(filter, schema).is_some() && compiles(filter, schema) {
                 TableProviderFilterPushDown::Inexact
             } else {
                 TableProviderFilterPushDown::Unsupported
@@ -271,12 +387,22 @@ impl ScanFilter {
     /// Rows that survive the predicates of one stage, given a batch of the stage's
     /// columns. The mask has no nulls: a predicate that evaluates to NULL rejects the
     /// row, as a `WHERE` clause does.
+    ///
+    /// A predicate that fails on the batch decides nothing here. The scan evaluates the
+    /// conjuncts of a filter one by one and in its own order, so it may reach a
+    /// conjunct on rows another conjunct guards it from, as the cast in
+    /// `x <> 'NA' AND CAST(x AS INT) > 0`. The pushdown is `Inexact`: DataFusion
+    /// evaluates the whole filter again on the rows the scan returns, with its own
+    /// evaluation order, and reports the error if it still applies.
     pub fn keep(&self, stage: usize, decoded: &RecordBatch) -> Result<BooleanArray> {
         let mut mask: Option<BooleanArray> = None;
         for predicate in &self.stages[stage].predicates {
-            let value = predicate
-                .evaluate(decoded)?
-                .into_array(decoded.num_rows())?;
+            let Ok(value) = predicate
+                .evaluate(decoded)
+                .and_then(|value| value.into_array(decoded.num_rows()))
+            else {
+                continue;
+            };
             let value = as_boolean_array(&value)?;
             let value = if value.null_count() > 0 {
                 prep_null_mask_filter(value)
@@ -288,7 +414,7 @@ impl ScanFilter {
                 Some(mask) => and(&mask, &value)?,
             });
         }
-        Ok(mask.expect("a filter stage has at least one predicate"))
+        Ok(mask.unwrap_or_else(|| BooleanArray::from(vec![true; decoded.num_rows()])))
     }
 
     /// Whether one row survives the predicates of a stage when the listed columns hold
@@ -307,6 +433,10 @@ impl ScanFilter {
     ) -> Result<bool> {
         let stage = &self.stages[stage];
         let Some((schema, predicates)) = &stage.wide else {
+            // A predicate of the stage has no wide form, so the real value cannot be
+            // tested here. Keeping the row is safe: DataFusion evaluates the predicate
+            // again above the scan, and a row that reaches the output with a value its
+            // column cannot hold fails the scan.
             return Ok(true);
         };
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(stage.columns.len());
@@ -320,7 +450,13 @@ impl ScanFilter {
         }
         let batch = RecordBatch::try_new(Arc::clone(schema), columns)?;
         for predicate in predicates {
-            let value = predicate.evaluate(&batch)?.into_array(1)?;
+            // As in `keep`: a predicate that fails decides nothing.
+            let Ok(value) = predicate
+                .evaluate(&batch)
+                .and_then(|value| value.into_array(1))
+            else {
+                continue;
+            };
             let value = as_boolean_array(&value)?;
             if value.is_null(0) || !value.value(0) {
                 return Ok(false);

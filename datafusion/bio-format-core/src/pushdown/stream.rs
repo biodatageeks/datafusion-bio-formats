@@ -15,6 +15,12 @@ use datafusion::common::{DataFusionError, Result};
 use futures::Stream;
 use std::sync::Arc;
 
+/// Lines a scan takes in before it lets the runtime run other tasks, whether or not it
+/// emitted a batch meanwhile. A scan whose filter rejects every record emits none, so
+/// without this bound it would read its whole input in one poll, and could not be
+/// cancelled before the end.
+const LINES_PER_POLL: usize = 65_536;
+
 /// Reads a local plain, gzip or BGZF file from its first to its last record.
 pub fn sequential_stream<D: StagedDecoder>(
     path: String,
@@ -25,14 +31,27 @@ pub fn sequential_stream<D: StagedDecoder>(
     try_stream! {
         let mut reader = LineReader::open(&path, &options).await?;
         let mut driver = RoundDriver::new(spec, batch_size);
+        let mut taken = 0usize;
         loop {
-            let end = reader.feed(|line: &[u8]| driver.push_line(line))?;
+            let mut full = false;
+            let end = reader
+                .feed(|line: &[u8]| -> Result<bool> {
+                    full = driver.push_line(line)?;
+                    taken += 1;
+                    Ok(full || taken >= LINES_PER_POLL)
+                })?;
             if end {
                 break;
             }
-            driver.process()?;
-            while let Some(batch) = driver.pop_batch() {
-                yield batch;
+            if full {
+                driver.process()?;
+                while let Some(batch) = driver.pop_batch() {
+                    yield batch;
+                }
+            }
+            if taken >= LINES_PER_POLL {
+                taken = 0;
+                tokio::task::yield_now().await;
             }
         }
         driver.finish()?;
@@ -53,14 +72,28 @@ pub fn remote_stream<D: StagedDecoder>(
     try_stream! {
         let mut reader = AsyncLineReader::open(&path, &options).await?;
         let mut driver = RoundDriver::new(spec, batch_size);
+        let mut taken = 0usize;
         loop {
-            let end = reader.feed(|line: &[u8]| driver.push_line(line)).await?;
+            let mut full = false;
+            let end = reader
+                .feed(|line: &[u8]| -> Result<bool> {
+                    full = driver.push_line(line)?;
+                    taken += 1;
+                    Ok(full || taken >= LINES_PER_POLL)
+                })
+                .await?;
             if end {
                 break;
             }
-            driver.process()?;
-            while let Some(batch) = driver.pop_batch() {
-                yield batch;
+            if full {
+                driver.process()?;
+                while let Some(batch) = driver.pop_batch() {
+                    yield batch;
+                }
+            }
+            if taken >= LINES_PER_POLL {
+                taken = 0;
+                tokio::task::yield_now().await;
             }
         }
         driver.finish()?;
@@ -84,6 +117,8 @@ pub fn indexed_stream<D: StagedDecoder>(
     try_stream! {
         let mut lines = IndexedLines::open(&path)?;
         let mut driver = RoundDriver::new(spec, batch_size);
+        // One budget for the partition: many small regions yield as often as a large one.
+        let mut taken = 0usize;
         for region in &regions {
             let chunks = index.chunks(region).map_err(|error| {
                 DataFusionError::Execution(format!(
@@ -93,13 +128,25 @@ pub fn indexed_stream<D: StagedDecoder>(
             })?;
             lines.query(chunks);
             loop {
-                let end = lines.feed(|line: &[u8]| driver.push_region_line(line, region))?;
+                let mut full = false;
+                let end = lines
+                    .feed(|line: &[u8]| -> Result<bool> {
+                        full = driver.push_region_line(line, region)?;
+                        taken += 1;
+                        Ok(full || taken >= LINES_PER_POLL)
+                    })?;
                 if end {
                     break;
                 }
-                driver.process()?;
-                while let Some(batch) = driver.pop_batch() {
-                    yield batch;
+                if full {
+                    driver.process()?;
+                    while let Some(batch) = driver.pop_batch() {
+                        yield batch;
+                    }
+                }
+                if taken >= LINES_PER_POLL {
+                    taken = 0;
+                    tokio::task::yield_now().await;
                 }
             }
         }
