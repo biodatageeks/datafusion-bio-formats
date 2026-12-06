@@ -1,0 +1,15 @@
+##description: pushdown edge cases
+chr1	src1	gene	1	5000	.	+	.	gene_id "g1"; gene_name "first base"; note "starts at one";
+chr1	src1	transcript	1	5000	0.5	+	.	gene_id "g1"; transcript_id "t1"; tag "a"; tag "b";
+chr1	src1	exon	1	200	0.9	+	.	gene_id "g1"; transcript_id "t1"; exon_number 1;
+chr1	src1	CDS	50	200	100	+	0	gene_id "g1"; transcript_id "t1"; note "100% identity, curated";
+chr1	src2	exon	300	450	1e-5	+	.	gene_id "g1"; transcript_id "t1"; note "has; semicolon";
+chr1	src2	CDS	300	450	12.25	+	1	gene_id "g1"; transcript_id "t1"; note "";
+chr1	src2	CDS	900	1200	0.5	+	2	gene_id "g1"; transcript_id "t1";
+chr1	src2	region	1000	200000	.	.	.	gene_id "r1"; note "x=y";
+chr1	src1	gene	16380	16390	3	-	.	gene_id "g2"; gene_name "spans leaf bin";
+chr1	src1	exon	40000	40100	0.25	-	.	gene_id "g2"; transcript_id "t2"; level 2;
+chr2	src1	gene	10	20	.	?	.	gene_id "g3"; gene_name "A"; gene_name "B"; gene_name "C";
+chr2	src3	CDS	10	20	7	-	0	gene_id "g3"; transcript_id "t3"; note "no trailing semicolon"
+chr2	src3	CDS	30	40	0.9	-	1	gene_id "g3"; transcript_id "t3"; Note "capital key";
+chrX	src1	gene	5	15	2.5	+	.	gene_id "g4"; note "€";

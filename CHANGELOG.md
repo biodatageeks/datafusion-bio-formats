@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- GFF and GTF: a start or end larger than 4,294,967,295 (the limit of the `UInt32`
+  columns) now fails a query on every read path, unless a filter the scan evaluates
+  shows that the query does not return that record. Sequential GFF reads used to drop such records silently, GTF reads
+  failed on them for every query, and indexed GFF reads failed even when another
+  filter excluded the record.
+- GFF and GTF: a region query on an indexed file that is split over several partitions
+  keeps the bounds of the query in every partition, also when one chromosome is queried
+  with several ranges.
+- GFF and GTF: files read through object storage (S3, GCS, Azure, HTTP) now return
+  their attributes. They used to come back as NULL, and filters on attribute columns
+  matched nothing.
+- GFF: an indexed read no longer turns an unreadable start into 0, no longer drops
+  records that have no attributes column, and keeps tabs inside the attributes column.
+  All read paths now apply the same rules to a line: lines with fewer than eight
+  fields, or with a start, end or score that is not a number, are skipped.
+- GTF: reads through object storage and through an index now apply the rules of a
+  local read to a line (they trimmed lines and reported errors differently), and
+  `object_storage_options = None` is accepted for a remote file.
 - GFF: a pushed filter on `start` now uses the output coordinate system, so
   0-based reads no longer lose rows at the boundary (#279).
 - GFF: every percent escape in an attribute value is decoded once, identically
@@ -43,8 +61,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the bounds of the query, so a bounded query no longer reads (or fails
   on) the rest of the chromosome.
 
+### Removed
+
+- GFF and GTF: the per-format filter evaluation (`filter_utils.rs`), the per-record
+  batch building, the per-format index size estimators and the `IndexedGffReader` /
+  `IndexedGtfReader` types. `datafusion_bio_format_core::pushdown::IndexedScan`
+  replaces them. The `GffTableProvider::new` and `GtfTableProvider::new` signatures and
+  the table schemas are unchanged.
+
 ### Changed
 
+- GFF and GTF read through a new shared module, `datafusion_bio_format_core::pushdown`.
+  Filters are compiled by DataFusion and evaluated inside the scan on the values the
+  scan emits, so a pushed filter returns exactly the rows a filter after the scan
+  returns. Only the columns a query uses are decoded, and lines are no longer copied
+  into a `String` per record. On GENCODE v50 (11.2 million records) `SELECT count(*)`
+  on a GFF takes 0.7 s instead of 6.0 s, `SELECT *` with three attribute columns 3.4 s
+  instead of 17 s, `WHERE type = 'gene'` 0.7 s instead of 5.9 s, and one chromosome of
+  an indexed file 0.44 s instead of 2.0 s.
+- GFF and GTF: `supports_filters_pushdown` now reports `Inexact` for every filter built
+  from comparisons, `IN`, `BETWEEN`, `LIKE`, `IS NULL`, a few string functions that
+  cannot fail (`upper`, `lower`, `length`, `starts_with`, `ends_with`, `contains`,
+  `trim`) and their `AND`/`OR`/`NOT` combinations on the table's columns (it reported
+  `Unsupported` for `IS NULL`, `OR`, `LIKE` and `NOT IN` before). When a query also
+  filters with anything else (another function, a function a session registered under
+  one of these names, arithmetic, a cast that can fail), the scan removes no row and
+  selects no index region: DataFusion filters alone, so that an error such a filter
+  raises is neither hidden nor raised early by the scan. The filters of such a query
+  are still reported `Inexact`; the scan uses the ones it can evaluate only to drop a
+  record whose start or end does not fit its column. This covers the filters DataFusion
+  shows the table: it keeps a volatile filter (one that calls `random()`, for example)
+  to itself, so the scan cannot take such a filter into account.
+- GFF and GTF: on an indexed file, filters on `chrom` (equality or `IN`) and on `start`
+  are answered by the index and not evaluated again by the scan.
+- GFF and GTF: text is checked for valid UTF-8 only in the columns a query returns. A
+  file with an invalid byte in a column the query does not read used to fail.
+- GFF and GTF: an indexed scan whose filters select no region (a chromosome the index
+  does not list, or an empty range) is planned as an empty scan and opens no file.
+- GTF: the compression of a local file is detected from its first bytes, as for GFF. A
+  file was read as plain text unless its name ended in `.gz` or `.gzip`.
 - Local FASTQ files read as one partition are decoded synchronously, by the
   same batch loop as the parallel BGZF and byte-range strategies, instead of
   through a per-record async stream. This covers plain gzip (now decompressed

@@ -37,16 +37,16 @@
 
 #![warn(missing_docs)]
 
-/// Filter expression evaluation and pushdown support
-mod filter_utils;
+/// The GTF line rules and column conversions, shared by every read path
+mod decoder;
 
 /// Physical execution plan for GTF file queries
 mod physical_exec;
 
-/// Storage abstraction for local GTF files
+/// Record readers for local and remote GTF files
 ///
-/// Supports plain text, GZIP, and BGZF compressed GTF file reading,
-/// as well as tabix-indexed region queries.
+/// Supports plain text, GZIP, and BGZF compressed GTF file reading. The table provider
+/// does not go through these readers; they serve callers that want the records.
 pub mod storage;
 
 /// Apache DataFusion table provider for GTF format
