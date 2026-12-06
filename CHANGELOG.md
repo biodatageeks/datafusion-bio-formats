@@ -87,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are answered by the index and not evaluated again by the scan.
 - GFF and GTF: text is checked for valid UTF-8 only in the columns a query returns. A
   file with an invalid byte in a column the query does not read used to fail.
+- GFF and GTF: an indexed scan whose filters select no region (a chromosome the index
+  does not list, or an empty range) is planned as an empty scan and opens no file.
 - Local FASTQ files read as one partition are decoded synchronously, by the
   same batch loop as the parallel BGZF and byte-range strategies, instead of
   through a per-record async stream. This covers plain gzip (now decompressed
