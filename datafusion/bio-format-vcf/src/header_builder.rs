@@ -612,22 +612,25 @@ fn find_format_field<'a>(
         }
     }
 
-    // Fallback: check for renamed column by convention when metadata was stripped
-    // (e.g., Polars → Arrow conversion drops field-level metadata)
-    for prefix in &["fmt_", "format_"] {
-        let prefixed = format!("{prefix}{format_name}");
-        if let Ok(idx) = schema.index_of(&prefixed) {
-            return Some(schema.field(idx));
-        }
-    }
-
     // Columnar multisample schema: genotypes: Struct<GT: List<T>, GQ: List<T>, ...>
+    // Checked before the name convention below: in a multisample schema a
+    // top-level `fmt_DP` is an INFO field of that name, and the FORMAT key's
+    // values, and so its declaration, come from the nested child.
     if let Ok(idx) = schema.index_of("genotypes") {
         let genotypes_field = schema.field(idx);
         if let DataType::Struct(struct_fields) = genotypes_field.data_type()
             && let Some(field) = struct_fields.iter().find(|f| f.name() == format_name)
         {
             return Some(field.as_ref());
+        }
+    }
+
+    // Fallback: check for renamed column by convention when metadata was stripped
+    // (e.g., Polars → Arrow conversion drops field-level metadata)
+    for prefix in &["fmt_", "format_"] {
+        let prefixed = format!("{prefix}{format_name}");
+        if let Ok(idx) = schema.index_of(&prefixed) {
+            return Some(schema.field(idx));
         }
     }
 
