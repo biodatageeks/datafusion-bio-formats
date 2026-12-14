@@ -12,9 +12,10 @@ use datafusion::prelude::*;
 use datafusion_bio_format_core::metadata::{
     AltAlleleMetadata, ContigMetadata, FilterMetadata, GENOTYPE_OUTPUT_MODE_KEY,
     GENOTYPE_SAMPLE_NAMES_KEY, VCF_ALTERNATIVE_ALLELES_KEY, VCF_CONTIGS_KEY,
-    VCF_FIELD_DESCRIPTION_KEY, VCF_FIELD_FORMAT_ID_KEY, VCF_FIELD_NUMBER_KEY, VCF_FIELD_TYPE_KEY,
-    VCF_FILE_FORMAT_KEY, VCF_FILTERS_KEY, VCF_FORMAT_FIELDS_KEY, VCF_SAMPLE_NAMES_KEY,
-    VcfFieldMetadata, from_json_string, to_json_string,
+    VCF_FIELD_DESCRIPTION_KEY, VCF_FIELD_FIELD_TYPE_KEY, VCF_FIELD_FORMAT_ID_KEY,
+    VCF_FIELD_NUMBER_KEY, VCF_FIELD_TYPE_KEY, VCF_FILE_FORMAT_KEY, VCF_FILTERS_KEY,
+    VCF_FORMAT_FIELDS_KEY, VCF_SAMPLE_NAMES_KEY, VcfFieldMetadata, from_json_string,
+    to_json_string,
 };
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
 use datafusion_bio_format_vcf::writer::VcfCompressionType;
@@ -1336,7 +1337,7 @@ async fn roundtrip_vcf(name: &str, content: &str, samples: &[&str]) -> String {
         .iter()
         .filter(|f| {
             f.metadata()
-                .get("bio.vcf.field.field_type")
+                .get(VCF_FIELD_FIELD_TYPE_KEY)
                 .is_some_and(|t| t == "INFO")
         })
         .map(|f| f.name().clone())
