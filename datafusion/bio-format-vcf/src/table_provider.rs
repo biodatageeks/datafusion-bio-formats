@@ -89,30 +89,41 @@ fn resolve_selected_samples(
 pub(crate) const UNDECLARED_FORMAT_DESCRIPTION: &str =
     "Not declared in the input header; added by the reader";
 
+/// Genotype keys VCF 4.2 reserves (section 1.6.2) with the same Number and
+/// Type as VCF 4.3. noodles only carries definitions from VCF 4.3 on, so a
+/// file older than 4.3 is looked up as 4.3 for these keys alone: 4.3 also
+/// reserves keys 4.2 does not, such as `PP`, and redefines some 4.2 keys.
+const VCF_4_2_GENOTYPE_KEYS: [&str; 15] = [
+    "AD", "ADF", "ADR", "DP", "EC", "FT", "GL", "GP", "GQ", "GT", "HQ", "MQ", "PL", "PQ", "PS",
+];
+
 /// Declares each of `keys` in `header` with the specification's definition
-/// of a reserved key (`DP` is a single Integer) and as a single String
-/// otherwise, the same assumption htslib makes. noodles only carries
-/// definitions from VCF 4.3 on, but VCF 4.2 reserves the same genotype keys
-/// with the same types, so an older file is looked up as 4.3. The record
-/// decoder takes a key's type from the header it is given, and every scan
-/// path declares the same keys on its header ([`with_requested_format_keys`]),
-/// so column type, decoded values and the written `##FORMAT` line agree.
+/// of a key the file's VCF version reserves (`DP` is a single Integer) and
+/// as a single String otherwise, the same assumption htslib makes. The
+/// record decoder takes a key's type from the header it is given, and every
+/// scan path declares the same keys on its header
+/// ([`with_requested_format_keys`]), so column type, decoded values and the
+/// written `##FORMAT` line agree.
 fn declare_format_keys<'a>(
     header: &mut noodles_vcf::Header,
     keys: impl IntoIterator<Item = &'a String>,
 ) {
-    use noodles_vcf::header::record::value::{Map, map::Format};
+    use noodles_vcf::header::{
+        FileFormat,
+        record::value::{Map, map::Format},
+    };
 
     let file_format = header.file_format();
-    let lookup = if (file_format.major(), file_format.minor()) < (4, 3) {
-        noodles_vcf::header::FileFormat::new(4, 3)
-    } else {
-        file_format
-    };
+    let before_4_3 = (file_format.major(), file_format.minor()) < (4, 3);
     for key in keys {
         if header.formats().contains_key(key.as_str()) {
             continue;
         }
+        let lookup = if before_4_3 && VCF_4_2_GENOTYPE_KEYS.contains(&key.as_str()) {
+            FileFormat::new(4, 3)
+        } else {
+            file_format
+        };
         let mut format = Map::<Format>::from((lookup, key.as_str()));
         if format.description().is_empty() {
             *format.description_mut() = UNDECLARED_FORMAT_DESCRIPTION.to_string();

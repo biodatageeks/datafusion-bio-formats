@@ -1535,13 +1535,18 @@ async fn single_sample_undeclared_format_keys_round_trip() {
     let vcf = "##fileformat=VCFv4.2\n\
 ##contig=<ID=chr1,length=1000>\n\
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
-chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/1:12\n";
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP:PP\t0/1:12:x\n";
     let written = roundtrip_vcf("undeclared_format_single", vcf, &["S1"]).await;
-    assert_eq!(sample_columns(&written), vec![vec!["GT:DP", "0/1:12"]]);
-    // VCF 4.2 reserves DP as one Integer, as 4.3 does.
+    assert_eq!(sample_columns(&written), vec![vec!["GT:DP:PP", "0/1:12:x"]]);
+    // VCF 4.2 reserves DP as one Integer, as 4.3 does. PP is reserved only
+    // from 4.3 on, so in a 4.2 file it is a single String like any other key.
     let declarations = format_declarations(&written);
-    assert_eq!(declarations.len(), 2, "{declarations:?}");
+    assert_eq!(declarations.len(), 3, "{declarations:?}");
     assert!(declarations[1].starts_with("##FORMAT=<ID=DP,Number=1,Type=Integer,"));
+    assert_eq!(
+        declarations[2],
+        "##FORMAT=<ID=PP,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+    );
 }
 
 #[tokio::test]
@@ -1637,4 +1642,73 @@ chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:FT\t0/1:PASS\t1/1:LowQ\n";
         header.formats().get("FT").map(|f| f.description()),
         Some("Filter indicating if this genotype was \"called\"")
     );
+}
+
+/// A record whose FORMAT is `.` still has a column per sample, and the scan's
+/// byte budget counts them: a cohort's run of such records must not let the
+/// scan read past its budget.
+#[tokio::test]
+async fn undeclared_format_scan_counts_sample_columns_of_a_record_without_format() {
+    use datafusion_bio_format_vcf::storage::{get_header, scan_undeclared_format_keys};
+
+    let samples = 1000;
+    let names: Vec<String> = (0..samples).map(|i| format!("S{i}")).collect();
+    let missing = vec!["."; samples].join("\t");
+    let with_xy = vec!["1"; samples].join("\t");
+    let vcf = format!(
+        "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{}\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\t.\t{missing}\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tXY\t{with_xy}\n",
+        names.join("\t")
+    );
+    let path = create_test_vcf("undeclared_format_scan_budget", &vcf)
+        .await
+        .unwrap();
+    let header = get_header(path.clone(), None).await.unwrap();
+    // The first record alone is 2 bytes per sample, so it uses the budget up.
+    let keys = scan_undeclared_format_keys(path.clone(), None, &header, 10, 2 * samples)
+        .await
+        .unwrap();
+    assert!(keys.is_empty(), "{keys:?}");
+    let keys = scan_undeclared_format_keys(path.clone(), None, &header, 10, 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(keys, vec!["XY".to_string()]);
+    cleanup_files(&[&path]).await;
+}
+
+/// A record the scan cannot read is reported, not taken as the end of the
+/// file: a scan that stopped early would build a schema without the keys
+/// after it, and the query would drop their values.
+#[tokio::test]
+async fn undeclared_format_scan_reports_a_record_it_cannot_read() {
+    use datafusion_bio_format_vcf::storage::{get_header, scan_undeclared_format_keys};
+
+    let vcf = "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n\
+chr1\t200\n";
+    let path = create_test_vcf("undeclared_format_scan_error", vcf)
+        .await
+        .unwrap();
+    let header = get_header(path.clone(), None).await.unwrap();
+    let result = scan_undeclared_format_keys(path.clone(), None, &header, 10, 1 << 20).await;
+    assert!(result.is_err(), "{result:?}");
+    cleanup_files(&[&path]).await;
+}
+
+/// A file the scan cannot open is an error to return, not a panic.
+#[tokio::test]
+async fn undeclared_format_scan_of_a_missing_file_is_an_error() {
+    use datafusion_bio_format_vcf::storage::{VcfLocalReader, scan_undeclared_format_keys};
+
+    let header = noodles_vcf::Header::default();
+    let path = "/tmp/test_write_undeclared_format_scan_missing.vcf".to_string();
+    let result = scan_undeclared_format_keys(path.clone(), None, &header, 10, 1 << 20).await;
+    assert!(result.is_err(), "{result:?}");
+    let reader = VcfLocalReader::try_new(path, Default::default()).await;
+    assert!(reader.is_err());
 }

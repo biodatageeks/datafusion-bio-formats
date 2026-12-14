@@ -349,11 +349,19 @@ pub async fn get_header(
     Ok(header)
 }
 
+/// The error a VCF reader gives for a compression it cannot read.
+fn unsupported_compression(compression_type: CompressionType) -> Error {
+    Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("compression type {compression_type:?} is not supported for VCF"),
+    )
+}
+
 /// How many leading records [`scan_undeclared_format_keys`] reads at most.
 pub const UNDECLARED_FORMAT_SCAN_RECORDS: usize = 1000;
 
-/// How many bytes of INFO and sample text [`scan_undeclared_format_keys`]
-/// reads at most, so a cohort VCF with many samples per record still costs a
+/// How many bytes of record text [`scan_undeclared_format_keys`] reads at
+/// most, so a cohort VCF with many samples per record still costs a
 /// bounded amount at schema time. The record that crosses the budget is the
 /// last one read.
 pub const UNDECLARED_FORMAT_SCAN_BYTES: usize = 16 * 1024 * 1024;
@@ -369,9 +377,8 @@ pub const UNDECLARED_FORMAT_SCAN_BYTES: usize = 16 * 1024 * 1024;
 /// over a whole-genome file at schema time costs as much as the query: a key
 /// that first appears later still gets no column.
 ///
-/// A record that does not parse ends the scan, and the query reports it when
-/// it reaches it. Any other read error is returned: a scan cut short by a
-/// storage error would leave a schema missing keys the query then drops.
+/// Every read error is returned, a record that does not parse included: a
+/// scan cut short would leave a schema missing keys the query then drops.
 ///
 /// # Errors
 ///
@@ -384,27 +391,32 @@ pub async fn scan_undeclared_format_keys(
     max_bytes: usize,
 ) -> Result<Vec<String>, Error> {
     let opts = object_storage_options.unwrap_or_default();
+    // Each sample column takes at least a value and a tab, even where FORMAT
+    // is `.` and the record's sample text is empty.
+    let min_sample_bytes = 2 * header.sample_names().len();
     let mut undeclared: Vec<String> = Vec::new();
     let mut bytes_read = 0;
     // Returns whether the scan should go on.
     let mut collect = |result: Result<Record, Error>| -> Result<bool, Error> {
-        let record = match result {
-            Ok(record) => record,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
-            Err(e) => return Err(e),
-        };
+        let record = result?;
         let samples = record.samples();
         for key in samples.keys().iter() {
             if !header.formats().contains_key(key) && !undeclared.iter().any(|k| k == key) {
                 undeclared.push(key.to_string());
             }
         }
-        bytes_read += samples.as_ref().len() + record.info().as_ref().len();
+        bytes_read += samples.as_ref().len().max(min_sample_bytes)
+            + record.reference_sequence_name().len()
+            + record.ids().as_ref().len()
+            + record.reference_bases().len()
+            + record.alternate_bases().as_ref().len()
+            + record.filters().as_ref().len()
+            + record.info().as_ref().len();
         Ok(bytes_read < max_bytes)
     };
     match get_storage_type(file_path.clone()) {
         StorageType::LOCAL => {
-            let mut reader = VcfLocalReader::new(file_path, opts).await;
+            let mut reader = VcfLocalReader::try_new(file_path, opts).await?;
             reader.read_header().await?;
             let mut records = reader.read_records().take(max_records);
             while let Some(result) = records.next().await {
@@ -414,7 +426,7 @@ pub async fn scan_undeclared_format_keys(
             }
         }
         _ => {
-            let mut reader = VcfRemoteReader::new(file_path, opts).await;
+            let mut reader = VcfRemoteReader::try_new(file_path, opts).await?;
             reader.read_header().await?;
             let mut records = reader.read_records().await.take(max_records);
             while let Some(result) = records.next().await {
@@ -479,6 +491,42 @@ impl VcfRemoteReader {
                 VcfRemoteReader::PLAIN(reader)
             }
             _ => panic!("Compression type not supported."),
+        }
+    }
+
+    /// Opens a remote VCF reader like [`VcfRemoteReader::new`], but returns
+    /// an error where `new` panics: when the file cannot be opened, or its
+    /// compression is not one a VCF reader supports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the compression cannot be detected, the file
+    /// cannot be opened, or the compression is not supported.
+    pub async fn try_new(
+        file_path: String,
+        object_storage_options: ObjectStorageOptions,
+    ) -> Result<Self, Error> {
+        let compression_type = get_compression_type(
+            file_path.clone(),
+            object_storage_options.clone().compression_type,
+            object_storage_options.clone(),
+        )
+        .await
+        .map_err(Error::other)?;
+        match compression_type {
+            CompressionType::BGZF => {
+                let inner = get_remote_stream_bgzf_async(file_path, object_storage_options)
+                    .await
+                    .map_err(Error::other)?;
+                Ok(VcfRemoteReader::BGZF(vcf::r#async::io::Reader::new(inner)))
+            }
+            CompressionType::GZIP => Ok(VcfRemoteReader::GZIP(
+                get_remote_vcf_gz_reader(file_path, object_storage_options).await?,
+            )),
+            CompressionType::NONE => Ok(VcfRemoteReader::PLAIN(
+                get_remote_vcf_reader(file_path, object_storage_options).await?,
+            )),
+            other => Err(unsupported_compression(other)),
         }
     }
 
@@ -586,6 +634,39 @@ impl VcfLocalReader {
                 VcfLocalReader::PLAIN(reader)
             }
             _ => panic!("Compression type not supported."),
+        }
+    }
+
+    /// Opens a local VCF reader like [`VcfLocalReader::new`], but returns an
+    /// error where `new` panics: when the file cannot be opened, or its
+    /// compression is not one a VCF reader supports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the compression cannot be detected, the file
+    /// cannot be opened, or the compression is not supported.
+    pub async fn try_new(
+        file_path: String,
+        object_storage_options: ObjectStorageOptions,
+    ) -> Result<Self, Error> {
+        let compression_type = get_compression_type(
+            file_path.clone(),
+            object_storage_options.clone().compression_type,
+            object_storage_options.clone(),
+        )
+        .await
+        .map_err(Error::other)?;
+        match compression_type {
+            CompressionType::BGZF => {
+                Ok(VcfLocalReader::BGZF(get_local_vcf_bgzf_reader(file_path)?))
+            }
+            CompressionType::GZIP => Ok(VcfLocalReader::GZIP(
+                get_local_vcf_gz_reader(file_path).await?,
+            )),
+            CompressionType::NONE => Ok(VcfLocalReader::PLAIN(
+                get_local_vcf_reader(file_path).await?,
+            )),
+            other => Err(unsupported_compression(other)),
         }
     }
 
