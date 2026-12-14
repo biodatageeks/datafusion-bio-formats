@@ -2,8 +2,8 @@ use crate::bcf::BcfExec;
 use crate::physical_exec::{RecordLayoutColumns, VcfExec};
 use crate::serializer::validate_vcf_serializable_genotypes;
 use crate::storage::{
-    UNDECLARED_FORMAT_SCAN_RECORDS, get_header, resolve_single_sample_format_column_name,
-    scan_undeclared_format_keys,
+    UNDECLARED_FORMAT_SCAN_BYTES, UNDECLARED_FORMAT_SCAN_RECORDS, get_header,
+    resolve_single_sample_format_column_name, scan_undeclared_format_keys,
 };
 use crate::write_exec::VcfWriteExec;
 use crate::writer::VcfCompressionType;
@@ -89,13 +89,14 @@ fn resolve_selected_samples(
 pub(crate) const UNDECLARED_FORMAT_DESCRIPTION: &str =
     "Not declared in the input header; added by the reader";
 
-/// Declares each of `keys` in `header` the way the record decoder already
-/// reads it: noodles parses the value of an undeclared key with the
-/// specification's definition when the file format has one for that key
-/// (VCF 4.3 and later reserve e.g. `DP`, a single Integer) and as a single
-/// String otherwise, the same assumption htslib makes. Declaring the same
-/// definition gives each key a column of the type the decoder produces, and
-/// lets the writer emit a `##FORMAT` line for it.
+/// Declares each of `keys` in `header` with the specification's definition
+/// of a reserved key (`DP` is a single Integer) and as a single String
+/// otherwise, the same assumption htslib makes. noodles only carries
+/// definitions from VCF 4.3 on, but VCF 4.2 reserves the same genotype keys
+/// with the same types, so an older file is looked up as 4.3. The record
+/// decoder takes a key's type from the header it is given, and every scan
+/// path declares the same keys on its header ([`with_requested_format_keys`]),
+/// so column type, decoded values and the written `##FORMAT` line agree.
 fn declare_format_keys<'a>(
     header: &mut noodles_vcf::Header,
     keys: impl IntoIterator<Item = &'a String>,
@@ -103,11 +104,16 @@ fn declare_format_keys<'a>(
     use noodles_vcf::header::record::value::{Map, map::Format};
 
     let file_format = header.file_format();
+    let lookup = if (file_format.major(), file_format.minor()) < (4, 3) {
+        noodles_vcf::header::FileFormat::new(4, 3)
+    } else {
+        file_format
+    };
     for key in keys {
         if header.formats().contains_key(key.as_str()) {
             continue;
         }
-        let mut format = Map::<Format>::from((file_format, key.as_str()));
+        let mut format = Map::<Format>::from((lookup, key.as_str()));
         if format.description().is_empty() {
             *format.description_mut() = UNDECLARED_FORMAT_DESCRIPTION.to_string();
         }
@@ -163,6 +169,18 @@ async fn determine_schema_from_header(
         }
         VcfInputFormat::Auto => unreachable!("input format must be resolved before reading"),
     };
+    let source_sample_names: Vec<String> = header
+        .sample_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let sample_selection = resolve_selected_samples(
+        &source_sample_names,
+        samples_to_include,
+        missing_sample_policy,
+    )?;
+    let sample_names = sample_selection.names().to_vec();
+
     // With every FORMAT field requested, also take the ones the records use
     // without a `##FORMAT` line. A BCF cannot hold such a key: its records
     // refer to keys by their index in the header dictionary.
@@ -170,14 +188,15 @@ async fn determine_schema_from_header(
     // so its column type matches what the decoder yields. A BCF header is
     // left as is: its checks rely on what the dictionary really declares.
     let undeclared_format_keys: Vec<String> = match format_fields {
-        None if input_format == VcfInputFormat::Vcf && !header.sample_names().is_empty() => {
+        None if input_format == VcfInputFormat::Vcf && !sample_names.is_empty() => {
             scan_undeclared_format_keys(
                 file_path.to_string(),
                 object_storage_options.clone(),
                 &header,
                 UNDECLARED_FORMAT_SCAN_RECORDS,
+                UNDECLARED_FORMAT_SCAN_BYTES,
             )
-            .await
+            .await?
         }
         Some(tags) if input_format == VcfInputFormat::Vcf => tags
             .iter()
@@ -196,17 +215,6 @@ async fn determine_schema_from_header(
     }
     let header_infos = header.infos();
     let header_formats = header.formats();
-    let source_sample_names: Vec<String> = header
-        .sample_names()
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let sample_selection = resolve_selected_samples(
-        &source_sample_names,
-        samples_to_include,
-        missing_sample_policy,
-    )?;
-    let sample_names = sample_selection.names().to_vec();
 
     // Extract header metadata for schema storage
     let file_format_obj = header.file_format();

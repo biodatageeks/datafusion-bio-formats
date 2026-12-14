@@ -2502,7 +2502,9 @@ fn load_formats_single_pass(
         return Ok(());
     }
 
+    let mut samples_seen = 0;
     for (sample_idx, sample) in samples.iter().enumerate().take(sample_count) {
+        samples_seen = sample_idx + 1;
         let base_builder_idx = sample_idx * num_format_fields;
 
         // Reset populated tracking for this sample
@@ -2658,6 +2660,15 @@ fn load_formats_single_pass(
                 format_builders[base_builder_idx + local_idx].append_null()?;
             }
         }
+    }
+
+    // A record with no FORMAT column (`.` or nothing) yields no samples at
+    // all; every builder still needs this row, or the columns come out
+    // shorter than the core ones.
+    for builder in
+        &mut format_builders[samples_seen * num_format_fields..sample_count * num_format_fields]
+    {
+        builder.append_null()?;
     }
 
     Ok(())

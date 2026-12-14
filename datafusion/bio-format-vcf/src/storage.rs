@@ -349,59 +349,82 @@ pub async fn get_header(
     Ok(header)
 }
 
-/// How many leading records [`scan_undeclared_format_keys`] reads.
+/// How many leading records [`scan_undeclared_format_keys`] reads at most.
 pub const UNDECLARED_FORMAT_SCAN_RECORDS: usize = 1000;
 
-/// Returns the FORMAT keys that the first `max_records` records of a text VCF
-/// use but `header` does not declare, in first-seen order.
+/// How many bytes of INFO and sample text [`scan_undeclared_format_keys`]
+/// reads at most, so a cohort VCF with many samples per record still costs a
+/// bounded amount at schema time. The record that crosses the budget is the
+/// last one read.
+pub const UNDECLARED_FORMAT_SCAN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Returns the FORMAT keys that the leading records of a text VCF use but
+/// `header` does not declare, in first-seen order.
 ///
 /// The schema is built from the header, so a key without a `##FORMAT` line
 /// would otherwise get no column, and its values would be dropped without a
 /// word. htslib accepts such files with a warning and declares the key
-/// itself; this lets the reader do the same. Only a prefix is read, because a
-/// full pass over a whole-genome file at schema time costs as much as the
-/// query: a key that first appears later still gets no column.
+/// itself; this lets the reader do the same. Only a prefix is read (at most
+/// `max_records` records and about `max_bytes` bytes), because a full pass
+/// over a whole-genome file at schema time costs as much as the query: a key
+/// that first appears later still gets no column.
 ///
-/// A record that fails to parse ends the scan; the scan itself never fails
-/// the caller, since the read that follows reports the same error.
+/// A record that does not parse ends the scan, and the query reports it when
+/// it reaches it. Any other read error is returned: a scan cut short by a
+/// storage error would leave a schema missing keys the query then drops.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read.
 pub async fn scan_undeclared_format_keys(
     file_path: String,
     object_storage_options: Option<ObjectStorageOptions>,
     header: &Header,
     max_records: usize,
-) -> Vec<String> {
+    max_bytes: usize,
+) -> Result<Vec<String>, Error> {
     let opts = object_storage_options.unwrap_or_default();
     let mut undeclared: Vec<String> = Vec::new();
-    let mut collect = |record: &Record| {
-        for key in record.samples().keys().iter() {
+    let mut bytes_read = 0;
+    // Returns whether the scan should go on.
+    let mut collect = |result: Result<Record, Error>| -> Result<bool, Error> {
+        let record = match result {
+            Ok(record) => record,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let samples = record.samples();
+        for key in samples.keys().iter() {
             if !header.formats().contains_key(key) && !undeclared.iter().any(|k| k == key) {
                 undeclared.push(key.to_string());
             }
         }
+        bytes_read += samples.as_ref().len() + record.info().as_ref().len();
+        Ok(bytes_read < max_bytes)
     };
     match get_storage_type(file_path.clone()) {
         StorageType::LOCAL => {
             let mut reader = VcfLocalReader::new(file_path, opts).await;
-            if reader.read_header().await.is_err() {
-                return undeclared;
-            }
+            reader.read_header().await?;
             let mut records = reader.read_records().take(max_records);
-            while let Some(Ok(record)) = records.next().await {
-                collect(&record);
+            while let Some(result) = records.next().await {
+                if !collect(result)? {
+                    break;
+                }
             }
         }
         _ => {
             let mut reader = VcfRemoteReader::new(file_path, opts).await;
-            if reader.read_header().await.is_err() {
-                return undeclared;
-            }
+            reader.read_header().await?;
             let mut records = reader.read_records().await.take(max_records);
-            while let Some(Ok(record)) = records.next().await {
-                collect(&record);
+            while let Some(result) = records.next().await {
+                if !collect(result)? {
+                    break;
+                }
             }
         }
     }
-    undeclared
+    Ok(undeclared)
 }
 
 /// Unified reader for remote VCF files with multiple compression format support.

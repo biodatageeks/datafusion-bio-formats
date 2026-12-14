@@ -1478,7 +1478,7 @@ async fn undeclared_format_keys_get_typed_columns() {
             other => panic!("unexpected genotypes child type {other:?}"),
         })
         .collect();
-    // VCF 4.3 reserves DP (one Integer); XY is reserved by no version, so it
+    // DP is reserved (one Integer); XY is reserved by no version, so it
     // is read as one String: the definitions the record decoder applies.
     assert_eq!(
         types,
@@ -1538,13 +1538,10 @@ async fn single_sample_undeclared_format_keys_round_trip() {
 chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/1:12\n";
     let written = roundtrip_vcf("undeclared_format_single", vcf, &["S1"]).await;
     assert_eq!(sample_columns(&written), vec![vec!["GT:DP", "0/1:12"]]);
-    // VCF 4.2 reserves no FORMAT key, so the decoder reads DP as a String.
+    // VCF 4.2 reserves DP as one Integer, as 4.3 does.
     let declarations = format_declarations(&written);
     assert_eq!(declarations.len(), 2, "{declarations:?}");
-    assert_eq!(
-        declarations[1],
-        "##FORMAT=<ID=DP,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
-    );
+    assert!(declarations[1].starts_with("##FORMAT=<ID=DP,Number=1,Type=Integer,"));
 }
 
 #[tokio::test]
@@ -1577,4 +1574,67 @@ async fn explicitly_requested_undeclared_format_key_reads_with_the_decoders_type
     let first = first.as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(first.iter().collect::<Vec<_>>(), vec![Some(12), Some(7)]);
     cleanup_files(&[&path]).await;
+}
+
+async fn select_all_row_count(name: &str, content: &str) -> usize {
+    let path = create_test_vcf(name, content).await.unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(create_read_provider(&path, None, None)))
+        .unwrap();
+    let batches = ctx
+        .sql("SELECT * FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    cleanup_files(&[&path]).await;
+    batches.iter().map(RecordBatch::num_rows).sum()
+}
+
+#[tokio::test]
+async fn single_sample_record_without_format_reads_alongside_one_with_it() {
+    let body = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\t.\t.\n";
+    let declared = format!(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n{body}"
+    );
+    let undeclared = format!("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n{body}");
+    assert_eq!(
+        select_all_row_count("missing_format_declared", &declared).await,
+        2
+    );
+    assert_eq!(
+        select_all_row_count("missing_format_undeclared", &undeclared).await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn inferred_description_with_quotes_is_escaped_and_reads_back() {
+    // VCF 4.3's FT description quotes a word: `... was "called"`.
+    let vcf = "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:FT\t0/1:PASS\t1/1:LowQ\n";
+    let written = roundtrip_vcf("undeclared_format_ft", vcf, &["S1", "S2"]).await;
+    let ft = written
+        .lines()
+        .find(|line| line.starts_with("##FORMAT=<ID=FT,"))
+        .expect("FT is declared");
+    assert!(ft.contains("\\\"called\\\""), "{ft}");
+
+    // The written header parses, and FT is declared in it.
+    let header_text: String = written
+        .lines()
+        .take_while(|line| line.starts_with('#'))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let header: noodles_vcf::Header = header_text.parse().expect("written header parses");
+    assert_eq!(
+        header.formats().get("FT").map(|f| f.description()),
+        Some("Filter indicating if this genotype was \"called\"")
+    );
 }
