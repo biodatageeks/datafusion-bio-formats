@@ -1549,6 +1549,48 @@ chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP:PP\t0/1:12:x\n";
     );
 }
 
+/// A file older than VCF 4.3 gets VCF 4.2's definitions: `CNL` is a list of
+/// Floats of any length, and `ADF`, which 4.2 does not reserve, is a single
+/// String.
+#[tokio::test]
+async fn legacy_undeclared_format_keys_use_vcf_4_2_definitions() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:CNL:ADF\t0/1:-1.5,-2.5,-3.5:x\t1/1:-0.5:y\n";
+    let written = roundtrip_vcf("undeclared_format_legacy", vcf, &["S1", "S2"]).await;
+    let declarations = format_declarations(&written);
+    assert_eq!(declarations.len(), 3, "{declarations:?}");
+    assert!(
+        declarations[1].starts_with("##FORMAT=<ID=CNL,Number=.,Type=Float,"),
+        "{declarations:?}"
+    );
+    assert_eq!(
+        declarations[2],
+        "##FORMAT=<ID=ADF,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+    );
+    assert_eq!(
+        sample_columns(&written),
+        vec![vec!["GT:CNL:ADF", "0/1:-1.5,-2.5,-3.5:x", "1/1:-0.5:y"]]
+    );
+}
+
+/// A FORMAT key that cannot be a `##FORMAT` ID, such as a mistyped `GT,DP`,
+/// gets no column, so the written header still parses.
+#[tokio::test]
+async fn undeclared_format_key_that_is_not_a_valid_id_is_not_read() {
+    let vcf = "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:GQ,DP\t0/1:12\t1/1:7\n";
+    let written = roundtrip_vcf("undeclared_format_invalid_id", vcf, &["S1", "S2"]).await;
+    let declarations = format_declarations(&written);
+    assert_eq!(declarations.len(), 1, "{declarations:?}");
+    assert!(declarations[0].starts_with("##FORMAT=<ID=GT,"));
+    let mut reader = noodles_vcf::io::Reader::new(written.as_bytes());
+    reader.read_header().expect("the written header parses");
+}
+
 #[tokio::test]
 async fn explicitly_requested_undeclared_format_key_reads_with_the_decoders_type() {
     let path = create_test_vcf("undeclared_format_explicit", UNDECLARED_FORMAT_VCF)
@@ -1617,6 +1659,29 @@ chr1\t200\t.\tC\tT\t50\tPASS\t.\t.\t.\n";
     );
 }
 
+/// A record that names FORMAT keys but has no sample column is truncated,
+/// not a record without genotypes: reading it is an error, not a null.
+#[tokio::test]
+async fn single_sample_record_with_format_but_no_sample_column_is_an_error() {
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tGT\n";
+    let path = create_test_vcf("format_without_sample_column", vcf)
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(create_read_provider(&path, None, None)))
+        .unwrap();
+    let result = ctx.sql("SELECT * FROM t").await.unwrap().collect().await;
+    cleanup_files(&[&path]).await;
+    let error = result
+        .expect_err("a truncated record is reported")
+        .to_string();
+    assert!(error.contains("sample column"), "{error}");
+}
+
 #[tokio::test]
 async fn inferred_description_with_quotes_is_escaped_and_reads_back() {
     // VCF 4.3's FT description quotes a word: `... was "called"`.
@@ -1644,9 +1709,9 @@ chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:FT\t0/1:PASS\t1/1:LowQ\n";
     );
 }
 
-/// A record whose FORMAT is `.` still has a column per sample, and the scan's
-/// byte budget counts them: a cohort's run of such records must not let the
-/// scan read past its budget.
+/// The scan's byte budget counts whole record lines: a FORMAT of `.` still
+/// has a column per sample, and a cohort's run of such records must not let
+/// the scan read past its budget.
 #[tokio::test]
 async fn undeclared_format_scan_counts_sample_columns_of_a_record_without_format() {
     use datafusion_bio_format_vcf::storage::{get_header, scan_undeclared_format_keys};
@@ -1667,7 +1732,8 @@ chr1\t200\t.\tC\tT\t50\tPASS\t.\tXY\t{with_xy}\n",
         .await
         .unwrap();
     let header = get_header(path.clone(), None).await.unwrap();
-    // The first record alone is 2 bytes per sample, so it uses the budget up.
+    // The first record's line alone is over 2 bytes per sample, so it uses
+    // the budget up.
     let keys = scan_undeclared_format_keys(path.clone(), None, &header, 10, 2 * samples)
         .await
         .unwrap();
@@ -1677,6 +1743,32 @@ chr1\t200\t.\tC\tT\t50\tPASS\t.\tXY\t{with_xy}\n",
         .unwrap();
     assert_eq!(keys, vec!["XY".to_string()]);
     cleanup_files(&[&path]).await;
+}
+
+/// Fields the scan does not otherwise look at, such as a long QUAL, count
+/// against its byte budget too.
+#[tokio::test]
+async fn undeclared_format_scan_counts_every_field_of_a_record_line() {
+    use datafusion_bio_format_vcf::storage::{get_header, scan_undeclared_format_keys};
+
+    let qual = format!("50.{}", "0".repeat(4000));
+    let vcf = format!(
+        "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t{qual}\tPASS\t.\tGT\t0/1\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tXY\t1\n"
+    );
+    let path = create_test_vcf("undeclared_format_scan_qual", &vcf)
+        .await
+        .unwrap();
+    let header = get_header(path.clone(), None).await.unwrap();
+    let keys = scan_undeclared_format_keys(path.clone(), None, &header, 10, 1000)
+        .await
+        .unwrap();
+    cleanup_files(&[&path]).await;
+    assert!(keys.is_empty(), "{keys:?}");
 }
 
 /// A record the scan cannot read is reported, not taken as the end of the
@@ -1711,4 +1803,45 @@ async fn undeclared_format_scan_of_a_missing_file_is_an_error() {
     assert!(result.is_err(), "{result:?}");
     let reader = VcfLocalReader::try_new(path, Default::default()).await;
     assert!(reader.is_err());
+}
+
+/// Registering a provider from inside a Tokio task scans the leading records
+/// through `block_on`. Plain-file reads spend the task's cooperative budget,
+/// and a nested executor never yields to restore it, so a scan longer than
+/// the budget must not depend on it.
+#[test]
+fn undeclared_format_scan_of_a_long_prefix_does_not_hang_registration() {
+    let mut vcf = String::from(
+        "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=100000000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n",
+    );
+    let info = "X".repeat(4096);
+    for pos in 1..=1000 {
+        vcf.push_str(&format!(
+            "chr1\t{pos}\t.\tA\tG\t50\tPASS\tNOTE={info}\tGT\t0/1\t1/1\n"
+        ));
+    }
+    let path = "/tmp/test_write_undeclared_format_scan_long_prefix.vcf".to_string();
+    std::fs::write(&path, vcf).unwrap();
+    // Register from a Tokio task on a thread of its own, so a hang fails the
+    // test after the timeout instead of stalling the whole run.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread_path = path.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let task =
+            runtime.spawn(async move { create_read_provider(&thread_path, None, None).schema() });
+        let schema = runtime.block_on(task).unwrap();
+        let _ = sender.send(schema);
+    });
+    let registered = receiver.recv_timeout(std::time::Duration::from_secs(30));
+    let _ = std::fs::remove_file(&path);
+    let schema = registered.expect("registration did not finish within 30 s");
+    assert!(schema.field_with_name("genotypes").is_ok());
 }

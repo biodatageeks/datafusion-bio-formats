@@ -360,7 +360,7 @@ fn unsupported_compression(compression_type: CompressionType) -> Error {
 /// How many leading records [`scan_undeclared_format_keys`] reads at most.
 pub const UNDECLARED_FORMAT_SCAN_RECORDS: usize = 1000;
 
-/// How many bytes of record text [`scan_undeclared_format_keys`] reads at
+/// How many bytes of record lines [`scan_undeclared_format_keys`] reads at
 /// most, so a cohort VCF with many samples per record still costs a
 /// bounded amount at schema time. The record that crosses the budget is the
 /// last one read.
@@ -391,36 +391,27 @@ pub async fn scan_undeclared_format_keys(
     max_bytes: usize,
 ) -> Result<Vec<String>, Error> {
     let opts = object_storage_options.unwrap_or_default();
-    // Each sample column takes at least a value and a tab, even where FORMAT
-    // is `.` and the record's sample text is empty.
-    let min_sample_bytes = 2 * header.sample_names().len();
     let mut undeclared: Vec<String> = Vec::new();
     let mut bytes_read = 0;
-    // Returns whether the scan should go on.
-    let mut collect = |result: Result<Record, Error>| -> Result<bool, Error> {
-        let record = result?;
-        let samples = record.samples();
-        for key in samples.keys().iter() {
+    // Takes a record and the bytes its line used, and returns whether the
+    // scan should go on.
+    let mut collect = |record: &Record, line_bytes: usize| -> bool {
+        for key in record.samples().keys().iter() {
             if !header.formats().contains_key(key) && !undeclared.iter().any(|k| k == key) {
                 undeclared.push(key.to_string());
             }
         }
-        bytes_read += samples.as_ref().len().max(min_sample_bytes)
-            + record.reference_sequence_name().len()
-            + record.ids().as_ref().len()
-            + record.reference_bases().len()
-            + record.alternate_bases().as_ref().len()
-            + record.filters().as_ref().len()
-            + record.info().as_ref().len();
-        Ok(bytes_read < max_bytes)
+        bytes_read += line_bytes;
+        bytes_read < max_bytes
     };
+    let mut record = Record::default();
     match get_storage_type(file_path.clone()) {
         StorageType::LOCAL => {
             let mut reader = VcfLocalReader::try_new(file_path, opts).await?;
             reader.read_header().await?;
-            let mut records = reader.read_records().take(max_records);
-            while let Some(result) = records.next().await {
-                if !collect(result)? {
+            for _ in 0..max_records {
+                let line_bytes = reader.read_record(&mut record).await?;
+                if line_bytes == 0 || !collect(&record, line_bytes) {
                     break;
                 }
             }
@@ -428,9 +419,9 @@ pub async fn scan_undeclared_format_keys(
         _ => {
             let mut reader = VcfRemoteReader::try_new(file_path, opts).await?;
             reader.read_header().await?;
-            let mut records = reader.read_records().await.take(max_records);
-            while let Some(result) = records.next().await {
-                if !collect(result)? {
+            for _ in 0..max_records {
+                let line_bytes = reader.read_record(&mut record).await?;
+                if line_bytes == 0 || !collect(&record, line_bytes) {
                     break;
                 }
             }
@@ -544,6 +535,23 @@ impl VcfRemoteReader {
             VcfRemoteReader::BGZF(reader) => reader.read_header().await,
             VcfRemoteReader::GZIP(reader) => reader.read_header().await,
             VcfRemoteReader::PLAIN(reader) => reader.read_header().await,
+        }
+    }
+
+    /// Reads one record into `record`, as noodles' `read_record` does.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes read, 0 at the end of the file
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read
+    pub async fn read_record(&mut self, record: &mut Record) -> Result<usize, Error> {
+        match self {
+            VcfRemoteReader::BGZF(reader) => reader.read_record(record).await,
+            VcfRemoteReader::GZIP(reader) => reader.read_record(record).await,
+            VcfRemoteReader::PLAIN(reader) => reader.read_record(record).await,
         }
     }
 
@@ -697,6 +705,23 @@ impl VcfLocalReader {
             VcfLocalReader::BGZF(reader) => stream::iter(reader.records()).boxed(),
             VcfLocalReader::GZIP(reader) => reader.records().boxed(),
             VcfLocalReader::PLAIN(reader) => reader.records().boxed(),
+        }
+    }
+
+    /// Reads one record into `record`, as noodles' `read_record` does.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes read, 0 at the end of the file
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read
+    pub async fn read_record(&mut self, record: &mut Record) -> Result<usize, Error> {
+        match self {
+            VcfLocalReader::BGZF(reader) => reader.read_record(record),
+            VcfLocalReader::GZIP(reader) => reader.read_record(record).await,
+            VcfLocalReader::PLAIN(reader) => reader.read_record(record).await,
         }
     }
 

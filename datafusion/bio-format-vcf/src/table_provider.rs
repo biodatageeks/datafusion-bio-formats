@@ -89,28 +89,118 @@ fn resolve_selected_samples(
 pub(crate) const UNDECLARED_FORMAT_DESCRIPTION: &str =
     "Not declared in the input header; added by the reader";
 
-/// Genotype keys VCF 4.2 reserves (section 1.6.2) with the same Number and
-/// Type as VCF 4.3. noodles only carries definitions from VCF 4.3 on, so a
-/// file older than 4.3 is looked up as 4.3 for these keys alone: 4.3 also
-/// reserves keys 4.2 does not, such as `PP`, and redefines some 4.2 keys.
-const VCF_4_2_GENOTYPE_KEYS: [&str; 15] = [
-    "AD", "ADF", "ADR", "DP", "EC", "FT", "GL", "GP", "GQ", "GT", "HQ", "MQ", "PL", "PQ", "PS",
-];
+/// The definition VCF 4.2 gives a FORMAT key: its reserved genotype fields
+/// and its FORMAT keys for structural variants. noodles carries definitions
+/// only from VCF 4.3 on, and 4.3 differs: it adds keys 4.2 does not reserve
+/// (`AD`, `ADF`, `ADR`, `PP`, ...) and makes `CNL` one value per genotype.
+fn vcf_4_2_format_definition(
+    key: &str,
+) -> Option<(
+    noodles_vcf::header::record::value::map::format::Number,
+    noodles_vcf::header::record::value::map::format::Type,
+    &'static str,
+)> {
+    use noodles_vcf::header::record::value::map::format::{Number, Type};
+
+    Some(match key {
+        "GT" => (Number::Count(1), Type::String, "Genotype"),
+        "DP" => (Number::Count(1), Type::Integer, "Read depth"),
+        "FT" => (
+            Number::Count(1),
+            Type::String,
+            r#"Filter indicating if this genotype was "called""#,
+        ),
+        "GL" => (Number::Samples, Type::Float, "Genotype likelihoods"),
+        "GLE" => (
+            Number::Count(1),
+            Type::String,
+            "Genotype likelihoods of heterogeneous ploidy",
+        ),
+        "PL" => (
+            Number::Samples,
+            Type::Integer,
+            "Phred-scaled genotype likelihoods rounded to the closest integer",
+        ),
+        "GP" => (
+            Number::Samples,
+            Type::Float,
+            "Phred-scaled genotype posterior probabilities",
+        ),
+        "GQ" => (
+            Number::Count(1),
+            Type::Integer,
+            "Conditional genotype quality",
+        ),
+        "HQ" => (Number::Count(2), Type::Integer, "Haplotype qualities"),
+        "PS" => (Number::Count(1), Type::Integer, "Phase set"),
+        "PQ" => (Number::Count(1), Type::Integer, "Phasing quality"),
+        "EC" => (
+            Number::AlternateBases,
+            Type::Integer,
+            "Expected alternate allele counts",
+        ),
+        "MQ" => (Number::Count(1), Type::Integer, "RMS mapping quality"),
+        "CN" => (
+            Number::Count(1),
+            Type::Integer,
+            "Copy number genotype for imprecise events",
+        ),
+        "CNQ" => (
+            Number::Count(1),
+            Type::Float,
+            "Copy number genotype quality for imprecise events",
+        ),
+        "CNL" => (
+            Number::Unknown,
+            Type::Float,
+            "Copy number genotype likelihood for imprecise events",
+        ),
+        "NQ" => (
+            Number::Count(1),
+            Type::Integer,
+            "Phred style probability score that the variant is novel",
+        ),
+        "HAP" => (
+            Number::Count(1),
+            Type::Integer,
+            "Unique haplotype identifier",
+        ),
+        "AHAP" => (
+            Number::Count(1),
+            Type::Integer,
+            "Unique identifier of ancestral haplotype",
+        ),
+        _ => return None,
+    })
+}
+
+/// Whether `key` can be written as a `##FORMAT` ID: the VCF specification
+/// allows `^[A-Za-z_][0-9A-Za-z_.]*$`.
+fn is_valid_format_id(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
 
 /// Declares each of `keys` in `header` with the specification's definition
 /// of a key the file's VCF version reserves (`DP` is a single Integer) and
-/// as a single String otherwise, the same assumption htslib makes. The
-/// record decoder takes a key's type from the header it is given, and every
-/// scan path declares the same keys on its header
-/// ([`with_requested_format_keys`]), so column type, decoded values and the
-/// written `##FORMAT` line agree.
+/// as a single String otherwise, the same assumption htslib makes. A file
+/// older than VCF 4.3 uses VCF 4.2's definitions. The record decoder takes a
+/// key's type from the header it is given, and every scan path declares the
+/// same keys on its header ([`with_requested_format_keys`]), so column type,
+/// decoded values and the written `##FORMAT` line agree.
 fn declare_format_keys<'a>(
     header: &mut noodles_vcf::Header,
     keys: impl IntoIterator<Item = &'a String>,
 ) {
-    use noodles_vcf::header::{
-        FileFormat,
-        record::value::{Map, map::Format},
+    use noodles_vcf::header::record::value::{
+        Map,
+        map::{
+            Format,
+            format::{Number, Type},
+        },
     };
 
     let file_format = header.file_format();
@@ -119,12 +209,13 @@ fn declare_format_keys<'a>(
         if header.formats().contains_key(key.as_str()) {
             continue;
         }
-        let lookup = if before_4_3 && VCF_4_2_GENOTYPE_KEYS.contains(&key.as_str()) {
-            FileFormat::new(4, 3)
+        let mut format = if before_4_3 {
+            let (number, ty, description) =
+                vcf_4_2_format_definition(key).unwrap_or((Number::Count(1), Type::String, ""));
+            Map::<Format>::new(number, ty, description)
         } else {
-            file_format
+            Map::<Format>::from((file_format, key.as_str()))
         };
-        let mut format = Map::<Format>::from((lookup, key.as_str()));
         if format.description().is_empty() {
             *format.description_mut() = UNDECLARED_FORMAT_DESCRIPTION.to_string();
         }
@@ -200,14 +291,30 @@ async fn determine_schema_from_header(
     // left as is: its checks rely on what the dictionary really declares.
     let undeclared_format_keys: Vec<String> = match format_fields {
         None if input_format == VcfInputFormat::Vcf && !sample_names.is_empty() => {
-            scan_undeclared_format_keys(
+            // The provider constructor drives this through `block_on`, which
+            // never yields to Tokio: once a task's cooperative budget is
+            // spent, its reads would wait forever for a yield that does not
+            // come. The scan is bounded by its own budget instead.
+            let keys = tokio::task::unconstrained(scan_undeclared_format_keys(
                 file_path.to_string(),
                 object_storage_options.clone(),
                 &header,
                 UNDECLARED_FORMAT_SCAN_RECORDS,
                 UNDECLARED_FORMAT_SCAN_BYTES,
-            )
-            .await?
+            ))
+            .await?;
+            // A key that cannot be a `##FORMAT` ID, such as a mistyped
+            // `GT,DP`, would make the written header unreadable. It gets no
+            // column, as before the scan existed.
+            let (valid, invalid): (Vec<String>, Vec<String>) =
+                keys.into_iter().partition(|key| is_valid_format_id(key));
+            if !invalid.is_empty() {
+                warn!(
+                    "VCF FORMAT keys that are not valid IDs are not read: {}",
+                    invalid.join(", ")
+                );
+            }
+            valid
         }
         Some(tags) if input_format == VcfInputFormat::Vcf => tags
             .iter()

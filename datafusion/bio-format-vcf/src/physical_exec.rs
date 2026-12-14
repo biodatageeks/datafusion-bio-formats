@@ -2664,7 +2664,17 @@ fn load_formats_single_pass(
 
     // A record with no FORMAT column (`.` or nothing) yields no samples at
     // all; every builder still needs this row, or the columns come out
-    // shorter than the core ones.
+    // shorter than the core ones. (noodles gives a FORMAT of `.` no sample
+    // text.) A record that has FORMAT text but fewer sample columns than
+    // selected samples is truncated instead.
+    if samples_seen < sample_count && !samples.is_empty() {
+        return Err(datafusion::arrow::error::ArrowError::InvalidArgumentError(
+            format!(
+                "VCF record has {samples_seen} sample column(s) for its FORMAT keys, \
+                 but {sample_count} samples are selected"
+            ),
+        ));
+    }
     for builder in
         &mut format_builders[samples_seen * num_format_fields..sample_count * num_format_fields]
     {
