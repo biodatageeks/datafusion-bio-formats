@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::storage::{
     IndexedVcfReader, VcfLocalReader, VcfRecordFields, VcfRemoteReader, open_local_vcf_sync,
 };
-use crate::table_provider::{format_to_arrow_type, info_to_arrow_type};
+use crate::table_provider::{format_to_arrow_type, info_to_arrow_type, with_requested_format_keys};
 use async_stream::__private::AsyncStream;
 use async_stream::try_stream;
 use datafusion::arrow::array::{
@@ -900,7 +900,7 @@ async fn get_local_vcf(
         object_storage_options.unwrap_or_default(),
     )
     .await;
-    let header = reader.read_header().await?;
+    let header = with_requested_format_keys(reader.read_header().await?, &format_fields);
     let infos = header.infos();
     let formats = header.formats();
     let mut record_num: usize = 0;
@@ -1141,6 +1141,7 @@ async fn get_local_vcf_sync(
     let stream = async_stream::try_stream! {
         let (mut reader, header) = open_local_vcf_sync(&file_path, compression_type)
             .map_err(|e| DataFusionError::Execution(format!("Failed to open VCF: {e}")))?;
+        let header = with_requested_format_keys(header, &format_fields);
 
         let infos = header.infos();
         let formats = header.formats();
@@ -1436,7 +1437,7 @@ async fn get_remote_vcf_stream(
         object_storage_options.unwrap_or_default(),
     )
     .await;
-    let header = reader.read_header().await?;
+    let header = with_requested_format_keys(reader.read_header().await?, &format_fields);
     let infos = header.infos();
     let formats = header.formats();
     let mut info_builders: (Vec<String>, Vec<DataType>, Vec<OptionalField>) =
@@ -3002,7 +3003,7 @@ async fn get_indexed_vcf_stream(
                 DataFusionError::Execution(format!("Failed to open indexed VCF: {e}"))
             })?;
 
-        let header = indexed_reader.header().clone();
+        let header = with_requested_format_keys(indexed_reader.header().clone(), &format_fields);
         let infos = header.infos();
         let formats = header.formats();
 

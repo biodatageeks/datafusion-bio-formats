@@ -1,7 +1,10 @@
 use crate::bcf::BcfExec;
 use crate::physical_exec::{RecordLayoutColumns, VcfExec};
 use crate::serializer::validate_vcf_serializable_genotypes;
-use crate::storage::{get_header, resolve_single_sample_format_column_name};
+use crate::storage::{
+    UNDECLARED_FORMAT_SCAN_RECORDS, get_header, resolve_single_sample_format_column_name,
+    scan_undeclared_format_keys,
+};
 use crate::write_exec::VcfWriteExec;
 use crate::writer::VcfCompressionType;
 use async_trait::async_trait;
@@ -81,6 +84,50 @@ fn resolve_selected_samples(
     )
 }
 
+/// Description given to a FORMAT key the input header does not declare and
+/// the VCF specification does not reserve.
+pub(crate) const UNDECLARED_FORMAT_DESCRIPTION: &str =
+    "Not declared in the input header; added by the reader";
+
+/// Declares each of `keys` in `header` the way the record decoder already
+/// reads it: noodles parses the value of an undeclared key with the
+/// specification's definition when the file format has one for that key
+/// (VCF 4.3 and later reserve e.g. `DP`, a single Integer) and as a single
+/// String otherwise, the same assumption htslib makes. Declaring the same
+/// definition gives each key a column of the type the decoder produces, and
+/// lets the writer emit a `##FORMAT` line for it.
+fn declare_format_keys<'a>(
+    header: &mut noodles_vcf::Header,
+    keys: impl IntoIterator<Item = &'a String>,
+) {
+    use noodles_vcf::header::record::value::{Map, map::Format};
+
+    let file_format = header.file_format();
+    for key in keys {
+        if header.formats().contains_key(key.as_str()) {
+            continue;
+        }
+        let mut format = Map::<Format>::from((file_format, key.as_str()));
+        if format.description().is_empty() {
+            *format.description_mut() = UNDECLARED_FORMAT_DESCRIPTION.to_string();
+        }
+        header.formats_mut().insert(key.clone(), format);
+    }
+}
+
+/// Gives a header read back at scan time the declarations the schema was
+/// built with, so the scan builds each requested FORMAT column with the
+/// schema's type. Requested keys the header already declares are untouched.
+pub(crate) fn with_requested_format_keys(
+    mut header: noodles_vcf::Header,
+    format_fields: &Option<Vec<String>>,
+) -> noodles_vcf::Header {
+    if let Some(tags) = format_fields {
+        declare_format_keys(&mut header, tags);
+    }
+    header
+}
+
 /// # Returns
 ///
 /// A tuple of `(schema, selected_sample_names, source_sample_names)` where
@@ -105,8 +152,9 @@ async fn determine_schema_from_header(
     Vec<String>,
     Vec<String>,
     Arc<noodles_vcf::Header>,
+    Vec<String>,
 )> {
-    let header = match input_format {
+    let mut header = match input_format {
         VcfInputFormat::Vcf => {
             get_header(file_path.to_string(), object_storage_options.clone()).await?
         }
@@ -115,6 +163,37 @@ async fn determine_schema_from_header(
         }
         VcfInputFormat::Auto => unreachable!("input format must be resolved before reading"),
     };
+    // With every FORMAT field requested, also take the ones the records use
+    // without a `##FORMAT` line. A BCF cannot hold such a key: its records
+    // refer to keys by their index in the header dictionary.
+    // An explicitly requested key the header lacks is declared the same way,
+    // so its column type matches what the decoder yields. A BCF header is
+    // left as is: its checks rely on what the dictionary really declares.
+    let undeclared_format_keys: Vec<String> = match format_fields {
+        None if input_format == VcfInputFormat::Vcf && !header.sample_names().is_empty() => {
+            scan_undeclared_format_keys(
+                file_path.to_string(),
+                object_storage_options.clone(),
+                &header,
+                UNDECLARED_FORMAT_SCAN_RECORDS,
+            )
+            .await
+        }
+        Some(tags) if input_format == VcfInputFormat::Vcf => tags
+            .iter()
+            .filter(|tag| !header.formats().contains_key(tag.as_str()))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !undeclared_format_keys.is_empty() {
+        warn!(
+            "VCF FORMAT keys not declared in the header: {}; declaring them as the VCF \
+             specification defines them, or as Number=1,Type=String",
+            undeclared_format_keys.join(", ")
+        );
+        declare_format_keys(&mut header, &undeclared_format_keys);
+    }
     let header_infos = header.infos();
     let header_formats = header.formats();
     let source_sample_names: Vec<String> = header
@@ -371,6 +450,7 @@ async fn determine_schema_from_header(
         sample_names,
         source_sample_names,
         Arc::new(header),
+        undeclared_format_keys,
     ))
 }
 
@@ -982,7 +1062,7 @@ impl VcfTableProvider {
             VcfInputFormat::Vcf => MissingSamplePolicy::Ignore,
             VcfInputFormat::Auto => unreachable!("input format is resolved"),
         });
-        let (mut schema, sample_names, source_sample_names, header) =
+        let (mut schema, sample_names, source_sample_names, header, undeclared_format_keys) =
             block_on(determine_schema_from_header(
                 &file_path,
                 &info_fields,
@@ -993,6 +1073,14 @@ impl VcfTableProvider {
                 input_format,
                 missing_sample_policy,
             ))?;
+        // A scan reads the header again, without the keys the records use
+        // undeclared; hand it the full list so it builds the same columns.
+        let format_fields = match format_fields {
+            None if !undeclared_format_keys.is_empty() => {
+                Some(header.formats().keys().map(ToString::to_string).collect())
+            }
+            other => other,
+        };
 
         // Extract contig names and lengths from schema metadata
         let contig_metadata: Vec<ContigMetadata> = schema

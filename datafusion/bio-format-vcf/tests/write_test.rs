@@ -1,9 +1,9 @@
 //! Integration tests for VCF write functionality
 
 use datafusion::arrow::array::{
-    Float64Array, Int8Array, Int32Builder, LargeListBuilder, LargeStringBuilder, ListArray,
-    ListBuilder, RecordBatch, StringArray, StringBuilder, StringViewBuilder, StructArray,
-    UInt32Array,
+    Float64Array, Int8Array, Int32Array, Int32Builder, LargeListBuilder, LargeStringBuilder,
+    ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StringViewBuilder,
+    StructArray, UInt32Array,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::TableProvider;
@@ -1447,4 +1447,134 @@ chr1\t100\t.\tA\tG\t50\tPASS\tfmt_DP=x\tGT:DP\t0|1:10\t1/1:20\n";
         sample_columns(&written),
         vec![vec!["GT:DP", "0|1:10", "1/1:20"]]
     );
+}
+
+const UNDECLARED_FORMAT_VCF: &str = "##fileformat=VCFv4.3\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/1:12\t1/1:7\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tGT:DP:XY\t0|1:9:a\t./.:.:b\n";
+
+fn format_declarations(vcf: &str) -> Vec<&str> {
+    vcf.lines()
+        .filter(|line| line.starts_with("##FORMAT="))
+        .collect()
+}
+
+#[tokio::test]
+async fn undeclared_format_keys_get_typed_columns() {
+    let path = create_test_vcf("undeclared_format_schema", UNDECLARED_FORMAT_VCF)
+        .await
+        .unwrap();
+    let schema = create_read_provider(&path, None, None).schema();
+    let DataType::Struct(children) = schema.field_with_name("genotypes").unwrap().data_type()
+    else {
+        panic!("two samples should nest FORMAT in a genotypes struct");
+    };
+    let types: Vec<(String, DataType)> = children
+        .iter()
+        .map(|child| match child.data_type() {
+            DataType::List(item) => (child.name().clone(), item.data_type().clone()),
+            other => panic!("unexpected genotypes child type {other:?}"),
+        })
+        .collect();
+    // VCF 4.3 reserves DP (one Integer); XY is reserved by no version, so it
+    // is read as one String: the definitions the record decoder applies.
+    assert_eq!(
+        types,
+        vec![
+            ("GT".to_string(), DataType::Utf8),
+            ("DP".to_string(), DataType::Int32),
+            ("XY".to_string(), DataType::Utf8),
+        ]
+    );
+
+    let explicit = create_read_provider(&path, None, Some(vec!["GT".to_string()])).schema();
+    let DataType::Struct(children) = explicit.field_with_name("genotypes").unwrap().data_type()
+    else {
+        panic!("two samples should nest FORMAT in a genotypes struct");
+    };
+    assert_eq!(
+        children
+            .iter()
+            .map(|c| c.name().as_str())
+            .collect::<Vec<_>>(),
+        vec!["GT"],
+        "an explicit format_fields list is taken as given"
+    );
+    cleanup_files(&[&path]).await;
+}
+
+#[tokio::test]
+async fn multisample_undeclared_format_keys_round_trip_with_declarations() {
+    let written = roundtrip_vcf(
+        "undeclared_format_multi",
+        UNDECLARED_FORMAT_VCF,
+        &["S1", "S2"],
+    )
+    .await;
+    assert_eq!(
+        sample_columns(&written),
+        vec![
+            vec!["GT:DP", "0/1:12", "1/1:7"],
+            vec!["GT:DP:XY", "0|1:9:a", "./.:.:b"],
+        ]
+    );
+    let declarations = format_declarations(&written);
+    assert_eq!(declarations.len(), 3, "{declarations:?}");
+    assert!(declarations[0].starts_with("##FORMAT=<ID=GT,Number=1,Type=String,"));
+    assert!(declarations[1].starts_with("##FORMAT=<ID=DP,Number=1,Type=Integer,"));
+    assert_eq!(
+        declarations[2],
+        "##FORMAT=<ID=XY,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+    );
+}
+
+#[tokio::test]
+async fn single_sample_undeclared_format_keys_round_trip() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/1:12\n";
+    let written = roundtrip_vcf("undeclared_format_single", vcf, &["S1"]).await;
+    assert_eq!(sample_columns(&written), vec![vec!["GT:DP", "0/1:12"]]);
+    // VCF 4.2 reserves no FORMAT key, so the decoder reads DP as a String.
+    let declarations = format_declarations(&written);
+    assert_eq!(declarations.len(), 2, "{declarations:?}");
+    assert_eq!(
+        declarations[1],
+        "##FORMAT=<ID=DP,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+    );
+}
+
+#[tokio::test]
+async fn explicitly_requested_undeclared_format_key_reads_with_the_decoders_type() {
+    let path = create_test_vcf("undeclared_format_explicit", UNDECLARED_FORMAT_VCF)
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    let provider = create_read_provider(&path, None, Some(vec!["DP".to_string()]));
+    ctx.register_table("t", Arc::new(provider)).unwrap();
+    let batches = ctx
+        .sql("SELECT genotypes FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let genotypes = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .unwrap();
+    let dp = genotypes
+        .column_by_name("DP")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<ListArray>()
+        .unwrap();
+    let first = dp.value(0);
+    let first = first.as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(first.iter().collect::<Vec<_>>(), vec![Some(12), Some(7)]);
+    cleanup_files(&[&path]).await;
 }
