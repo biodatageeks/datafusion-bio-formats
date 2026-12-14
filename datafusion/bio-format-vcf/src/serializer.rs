@@ -705,6 +705,14 @@ fn write_resolved_format_and_samples(
     Ok(())
 }
 
+/// Writes a missing FORMAT column and a missing value for each sample.
+fn push_missing_format_and_samples(line: &mut String, num_samples: usize) {
+    line.push_str("\t.");
+    for _ in 0..num_samples {
+        line.push_str("\t.");
+    }
+}
+
 /// Moves GT to the front of a FORMAT key list, as the specification requires
 /// when it is present, keeping the other keys in order. `carried` is how many
 /// leading keys came from the record's own list: a GT among those is where the
@@ -933,6 +941,7 @@ pub fn batch_to_vcf_lines_for_file_format(
         let row_format_keys = carried_format_keys
             .as_ref()
             .and_then(|col| value_at(col, row));
+        let fixed_columns_end = line.len();
         if let Some(ref resolved) = resolved_genotypes {
             write_resolved_format_and_samples(
                 resolved,
@@ -958,6 +967,13 @@ pub fn batch_to_vcf_lines_for_file_format(
                     line.push_str(sample);
                 }
             }
+        }
+        // The header declares FORMAT and one column per sample, so every record
+        // carries them. A record with no FORMAT key left to write (every value
+        // missing, or a source FORMAT of `.`) gets `.` for each, as bcftools
+        // writes it.
+        if num_samples > 0 && line.len() == fixed_columns_end {
+            push_missing_format_and_samples(&mut line, num_samples);
         }
 
         records.push(VcfRecordLine { line });

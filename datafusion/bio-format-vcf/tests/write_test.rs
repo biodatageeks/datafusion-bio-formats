@@ -1319,3 +1319,131 @@ async fn test_write_vcf_format_type_inference_from_arrow_types() {
 
     cleanup_files(&[output_path]).await;
 }
+
+/// Reads `content` with every INFO and FORMAT field, writes it back through
+/// `INSERT OVERWRITE`, and returns the output VCF text.
+async fn roundtrip_vcf(name: &str, content: &str, samples: &[&str]) -> String {
+    let input_path = create_test_vcf(&format!("{name}_input"), content)
+        .await
+        .unwrap();
+    let output_path = format!("/tmp/test_write_{name}_output.vcf");
+
+    let ctx = SessionContext::new();
+    let source = create_read_provider(&input_path, None, None);
+    let source_schema = source.schema();
+    let info_fields: Vec<String> = source_schema
+        .fields()
+        .iter()
+        .filter(|f| {
+            f.metadata()
+                .get("bio.vcf.field.field_type")
+                .is_some_and(|t| t == "INFO")
+        })
+        .map(|f| f.name().clone())
+        .collect();
+    let format_fields: Vec<String> = match source_schema
+        .field_with_name("genotypes")
+        .map(|f| f.data_type().clone())
+    {
+        Ok(DataType::Struct(children)) => children.iter().map(|c| c.name().clone()).collect(),
+        _ => source_schema
+            .fields()
+            .iter()
+            .filter_map(|f| f.metadata().get(VCF_FIELD_FORMAT_ID_KEY).cloned())
+            .collect(),
+    };
+    ctx.register_table("source", Arc::new(source)).unwrap();
+    let dest = VcfTableProvider::new_for_write(
+        output_path.clone(),
+        source_schema,
+        info_fields,
+        format_fields,
+        samples.iter().map(|s| s.to_string()).collect(),
+        true,
+    );
+    ctx.register_table("dest", Arc::new(dest)).unwrap();
+    ctx.sql("INSERT OVERWRITE dest SELECT * FROM source")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let written = fs::read_to_string(&output_path).await.unwrap();
+    cleanup_files(&[&input_path, &output_path]).await;
+    written
+}
+
+/// The FORMAT column and the sample columns of each data line.
+fn sample_columns(vcf: &str) -> Vec<Vec<String>> {
+    vcf.lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').skip(8).map(str::to_string).collect())
+        .collect()
+}
+
+#[tokio::test]
+async fn multisample_record_with_every_format_value_missing_keeps_its_sample_columns() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0|1:10\t1/1:20\n\
+chr1\t200\t.\tC\tT\t60\tPASS\t.\tDP\t.\t.\n\
+chr1\t300\t.\tG\tA\t70\tPASS\t.\t.\t.\t.\n";
+    let written = roundtrip_vcf("all_missing_multi", vcf, &["S1", "S2"]).await;
+    assert_eq!(
+        sample_columns(&written),
+        vec![
+            vec!["GT:DP", "0|1:10", "1/1:20"],
+            vec![".", ".", "."],
+            vec![".", ".", "."],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn single_sample_record_with_every_format_value_missing_keeps_its_sample_column() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\n\
+chr1\t200\t.\tC\tT\t60\tPASS\t.\tGT\t.\n";
+    let written = roundtrip_vcf("all_missing_single", vcf, &["S1"]).await;
+    assert_eq!(
+        sample_columns(&written),
+        vec![vec!["GT", "0/1"], vec![".", "."]]
+    );
+}
+
+/// In a multisample schema a top-level `fmt_DP` is an INFO field, not the
+/// reader's alias for FORMAT `DP`: the FORMAT declaration comes from the
+/// nested `genotypes` child.
+#[tokio::test]
+async fn multisample_format_declaration_ignores_an_info_field_named_like_its_alias() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+##INFO=<ID=fmt_DP,Number=1,Type=String,Description=\"An INFO field\">\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\tfmt_DP=x\tGT:DP\t0|1:10\t1/1:20\n";
+    let written = roundtrip_vcf("nested_format_alias", vcf, &["S1", "S2"]).await;
+    let dp: Vec<&str> = written
+        .lines()
+        .filter(|line| line.starts_with("##FORMAT=<ID=DP,"))
+        .collect();
+    assert_eq!(
+        dp,
+        vec!["##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">"]
+    );
+    assert!(
+        written.contains("##INFO=<ID=fmt_DP,Number=1,Type=String,Description=\"An INFO field\">")
+    );
+    assert_eq!(
+        sample_columns(&written),
+        vec![vec!["GT:DP", "0|1:10", "1/1:20"]]
+    );
+}
