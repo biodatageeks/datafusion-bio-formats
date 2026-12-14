@@ -2024,6 +2024,18 @@ impl MultiSampleFormatBuilder {
                 break;
             }
         }
+        // noodles gives a FORMAT of `.` no sample text, and such a record
+        // reads as missing for every sample. A record with FORMAT text but
+        // without a column for each selected sample is truncated.
+        if remaining_selected > 0 && !samples.is_empty() {
+            return Err(datafusion::arrow::error::ArrowError::InvalidArgumentError(
+                format!(
+                    "VCF record has too few sample columns for its FORMAT keys: \
+                     {remaining_selected} of {} selected samples are missing",
+                    self.sample_names.len()
+                ),
+            ));
+        }
 
         // Build: for each FORMAT field, append a list of N sample values.
         let array_pools = ParsedArrayPools {

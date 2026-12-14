@@ -1479,14 +1479,19 @@ async fn undeclared_format_keys_get_typed_columns() {
         })
         .collect();
     // DP is reserved (one Integer); XY is reserved by no version, so it
-    // is read as one String: the definitions the record decoder applies.
+    // is read as a list of Strings: the definitions the record decoder
+    // applies.
     assert_eq!(
-        types,
-        vec![
+        types[..2],
+        [
             ("GT".to_string(), DataType::Utf8),
             ("DP".to_string(), DataType::Int32),
-            ("XY".to_string(), DataType::Utf8),
         ]
+    );
+    assert_eq!(types[2].0, "XY");
+    assert!(
+        matches!(&types[2].1, DataType::List(item) if item.data_type() == &DataType::Utf8),
+        "{types:?}"
     );
 
     let explicit = create_read_provider(&path, None, Some(vec!["GT".to_string()])).schema();
@@ -1526,7 +1531,7 @@ async fn multisample_undeclared_format_keys_round_trip_with_declarations() {
     assert!(declarations[1].starts_with("##FORMAT=<ID=DP,Number=1,Type=Integer,"));
     assert_eq!(
         declarations[2],
-        "##FORMAT=<ID=XY,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+        "##FORMAT=<ID=XY,Number=.,Type=String,Description=\"Not declared in the input header; added by the reader\">"
     );
 }
 
@@ -1539,19 +1544,20 @@ chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:DP:PP\t0/1:12:x\n";
     let written = roundtrip_vcf("undeclared_format_single", vcf, &["S1"]).await;
     assert_eq!(sample_columns(&written), vec![vec!["GT:DP:PP", "0/1:12:x"]]);
     // VCF 4.2 reserves DP as one Integer, as 4.3 does. PP is reserved only
-    // from 4.3 on, so in a 4.2 file it is a single String like any other key.
+    // from 4.3 on, so in a 4.2 file it is a list of Strings like any other
+    // key.
     let declarations = format_declarations(&written);
     assert_eq!(declarations.len(), 3, "{declarations:?}");
     assert!(declarations[1].starts_with("##FORMAT=<ID=DP,Number=1,Type=Integer,"));
     assert_eq!(
         declarations[2],
-        "##FORMAT=<ID=PP,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+        "##FORMAT=<ID=PP,Number=.,Type=String,Description=\"Not declared in the input header; added by the reader\">"
     );
 }
 
 /// A file older than VCF 4.3 gets VCF 4.2's definitions: `CNL` is a list of
-/// Floats of any length, and `ADF`, which 4.2 does not reserve, is a single
-/// String.
+/// Floats of any length, and `ADF`, which 4.2 does not reserve, is a list of
+/// Strings.
 #[tokio::test]
 async fn legacy_undeclared_format_keys_use_vcf_4_2_definitions() {
     let vcf = "##fileformat=VCFv4.2\n\
@@ -1567,7 +1573,7 @@ chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:CNL:ADF\t0/1:-1.5,-2.5,-3.5:x\t1/1:-0.5:y\n"
     );
     assert_eq!(
         declarations[2],
-        "##FORMAT=<ID=ADF,Number=1,Type=String,Description=\"Not declared in the input header; added by the reader\">"
+        "##FORMAT=<ID=ADF,Number=.,Type=String,Description=\"Not declared in the input header; added by the reader\">"
     );
     assert_eq!(
         sample_columns(&written),
@@ -1589,6 +1595,87 @@ chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:GQ,DP\t0/1:12\t1/1:7\n";
     assert!(declarations[0].starts_with("##FORMAT=<ID=GT,"));
     let mut reader = noodles_vcf::io::Reader::new(written.as_bytes());
     reader.read_header().expect("the written header parses");
+}
+
+/// A key no version reserves keeps its commas as list separators: VCF 4.2
+/// does not reserve `AD`, and `10,8` is written back as `10,8`.
+#[tokio::test]
+async fn undeclared_unreserved_format_key_keeps_its_list_values() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:AD\t0/1:10,8\t1/1:0,12\n";
+    let written = roundtrip_vcf("undeclared_format_list", vcf, &["S1", "S2"]).await;
+    assert_eq!(
+        sample_columns(&written),
+        vec![vec!["GT:AD", "0/1:10,8", "1/1:0,12"]]
+    );
+    let single = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:AD\t0/1:10,8\n";
+    let written = roundtrip_vcf("undeclared_format_list_single", single, &["S1"]).await;
+    assert_eq!(sample_columns(&written), vec![vec!["GT:AD", "0/1:10,8"]]);
+}
+
+/// Before VCF 4.3 a FORMAT key may start with a digit.
+#[tokio::test]
+async fn legacy_undeclared_format_key_may_start_with_a_digit() {
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr1,length=1000>\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT:1KG\t0/1:a\t1/1:b\n";
+    let written = roundtrip_vcf("undeclared_format_digit", vcf, &["S1", "S2"]).await;
+    assert_eq!(
+        sample_columns(&written),
+        vec![vec!["GT:1KG", "0/1:a", "1/1:b"]]
+    );
+}
+
+/// An explicitly requested FORMAT field that cannot be a `##FORMAT` ID is
+/// refused when the table is created.
+#[tokio::test]
+async fn explicitly_requested_invalid_format_id_is_an_error() {
+    let path = create_test_vcf("undeclared_format_explicit_invalid", UNDECLARED_FORMAT_VCF)
+        .await
+        .unwrap();
+    let result = VcfTableProvider::new(
+        path.clone(),
+        None,
+        Some(vec!["GQ,DP".to_string()]),
+        None,
+        true,
+    );
+    cleanup_files(&[&path]).await;
+    let Err(error) = result else {
+        panic!("an invalid ID is refused");
+    };
+    let error = error.to_string();
+    assert!(error.contains("not a valid FORMAT ID"), "{error}");
+}
+
+/// A multisample record that has FORMAT text but too few sample columns is
+/// truncated: reading it is an error, not a missing call.
+#[tokio::test]
+async fn multisample_record_with_too_few_sample_columns_is_an_error() {
+    let vcf = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n\
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\n\
+chr1\t100\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t1/1\n\
+chr1\t200\t.\tC\tT\t50\tPASS\t.\tGT\t0/1\n\
+chr1\t300\t.\tG\tA\t50\tPASS\t.\t.\t.\t.\n";
+    let path = create_test_vcf("multisample_too_few_sample_columns", vcf)
+        .await
+        .unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table("t", Arc::new(create_read_provider(&path, None, None)))
+        .unwrap();
+    let result = ctx.sql("SELECT * FROM t").await.unwrap().collect().await;
+    cleanup_files(&[&path]).await;
+    let error = result
+        .expect_err("a truncated record is reported")
+        .to_string();
+    assert!(error.contains("sample columns"), "{error}");
 }
 
 #[tokio::test]

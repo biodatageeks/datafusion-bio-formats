@@ -174,19 +174,27 @@ fn vcf_4_2_format_definition(
     })
 }
 
-/// Whether `key` can be written as a `##FORMAT` ID: the VCF specification
-/// allows `^[A-Za-z_][0-9A-Za-z_.]*$`.
-fn is_valid_format_id(key: &str) -> bool {
+/// Whether `key` can be written as a `##FORMAT` ID in a file of
+/// `file_format`. VCF 4.3 allows `^[A-Za-z_][0-9A-Za-z_.]*$`; earlier
+/// versions only ask for an alphanumeric key, so a leading digit (`1KG`) is
+/// allowed there.
+fn is_valid_format_id(file_format: noodles_vcf::header::FileFormat, key: &str) -> bool {
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
     let mut chars = key.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let first_ok = if (file_format.major(), file_format.minor()) < (4, 3) {
+        is_id_char(first)
+    } else {
+        first.is_ascii_alphabetic() || first == '_'
+    };
+    first_ok && chars.all(is_id_char)
 }
 
 /// Declares each of `keys` in `header` with the specification's definition
 /// of a key the file's VCF version reserves (`DP` is a single Integer) and
-/// as a single String otherwise, the same assumption htslib makes. A file
+/// as a list of Strings (`Number=.`) otherwise. A file
 /// older than VCF 4.3 uses VCF 4.2's definitions. The record decoder takes a
 /// key's type from the header it is given, and every scan path declares the
 /// same keys on its header ([`with_requested_format_keys`]), so column type,
@@ -211,12 +219,18 @@ fn declare_format_keys<'a>(
         }
         let mut format = if before_4_3 {
             let (number, ty, description) =
-                vcf_4_2_format_definition(key).unwrap_or((Number::Count(1), Type::String, ""));
+                vcf_4_2_format_definition(key).unwrap_or((Number::Unknown, Type::String, ""));
             Map::<Format>::new(number, ty, description)
         } else {
             Map::<Format>::from((file_format, key.as_str()))
         };
+        // noodles gives a key its version does not reserve no description.
+        // Read its values as a list of Strings: a comma then stays a list
+        // separator, and `10,8` is written back as it was read, not as one
+        // String with an escaped comma.
         if format.description().is_empty() {
+            *format.number_mut() = Number::Unknown;
+            *format.type_mut() = Type::String;
             *format.description_mut() = UNDECLARED_FORMAT_DESCRIPTION.to_string();
         }
         header.formats_mut().insert(key.clone(), format);
@@ -306,8 +320,9 @@ async fn determine_schema_from_header(
             // A key that cannot be a `##FORMAT` ID, such as a mistyped
             // `GT,DP`, would make the written header unreadable. It gets no
             // column, as before the scan existed.
-            let (valid, invalid): (Vec<String>, Vec<String>) =
-                keys.into_iter().partition(|key| is_valid_format_id(key));
+            let (valid, invalid): (Vec<String>, Vec<String>) = keys
+                .into_iter()
+                .partition(|key| is_valid_format_id(header.file_format(), key));
             if !invalid.is_empty() {
                 warn!(
                     "VCF FORMAT keys that are not valid IDs are not read: {}",
@@ -316,11 +331,24 @@ async fn determine_schema_from_header(
             }
             valid
         }
-        Some(tags) if input_format == VcfInputFormat::Vcf => tags
-            .iter()
-            .filter(|tag| !header.formats().contains_key(tag.as_str()))
-            .cloned()
-            .collect(),
+        Some(tags) if input_format == VcfInputFormat::Vcf => {
+            let missing: Vec<String> = tags
+                .iter()
+                .filter(|tag| !header.formats().contains_key(tag.as_str()))
+                .cloned()
+                .collect();
+            // A declaration for such a key would make the written header
+            // unreadable.
+            if let Some(invalid) = missing
+                .iter()
+                .find(|tag| !is_valid_format_id(header.file_format(), tag))
+            {
+                return Err(datafusion::common::DataFusionError::Plan(format!(
+                    "requested VCF FORMAT field '{invalid}' is not a valid FORMAT ID"
+                )));
+            }
+            missing
+        }
         _ => Vec::new(),
     };
     if !undeclared_format_keys.is_empty() {
