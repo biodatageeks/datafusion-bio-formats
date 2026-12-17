@@ -35,7 +35,7 @@
 #![warn(missing_docs)]
 
 /// Filter expression evaluation and pushdown support
-mod filter_utils;
+mod decoder;
 
 /// Physical execution plan for GFF file queries
 mod physical_exec;

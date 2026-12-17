@@ -1170,23 +1170,9 @@ async fn test_gtf_csi_only_index_supports_full_and_region_scans() {
     std::fs::copy(format!("{fixture_dir}/multi_chrom.gtf.gz"), &gtf_path).unwrap();
     std::fs::copy(format!("{fixture_dir}/multi_chrom.gtf.gz.csi"), &csi_path).unwrap();
 
-    let estimates = datafusion_bio_format_gtf::storage::estimate_sizes_from_index(
-        csi_path.to_str().unwrap(),
-        &[datafusion_bio_format_core::genomic_filter::GenomicRegion {
-            chrom: "chr1".to_string(),
-            start: None,
-            end: None,
-            unmapped_tail: false,
-        }],
-        &["chr1".to_string()],
-        &[],
-    );
-    assert!(estimates[0].contig_length.is_some());
-    assert!(!estimates[0].nonempty_bin_positions.is_empty());
-    assert_eq!(estimates[0].leaf_bin_span, 16_384);
-
     let table =
         GtfTableProvider::new(gtf_path.to_string_lossy().into_owned(), None, None, true).unwrap();
+    let counters = table.scan_counters();
     let ctx = SessionContext::new();
     ctx.register_table("gtf", Arc::new(table)).unwrap();
 
@@ -1198,7 +1184,9 @@ async fn test_gtf_csi_only_index_supports_full_and_region_scans() {
         .await
         .unwrap();
     assert_eq!(total_rows(&full_scan), 10);
+    assert_eq!(counters.records(), 10);
 
+    counters.reset();
     let region_scan = ctx
         .sql("SELECT chrom FROM gtf WHERE chrom = 'chr1'")
         .await
@@ -1207,4 +1195,6 @@ async fn test_gtf_csi_only_index_supports_full_and_region_scans() {
         .await
         .unwrap();
     assert_eq!(total_rows(&region_scan), 5);
+    // The CSI answered the region: only the records of chr1 were read.
+    assert_eq!(counters.records(), 5);
 }
