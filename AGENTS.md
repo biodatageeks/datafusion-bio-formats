@@ -57,3 +57,13 @@ Keep this managed block so 'openspec update' can refresh the instructions.
 - Storage backends via `opendal`: prefer environment credentials (e.g., `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_STORAGE_*`). Do not commit secrets or large data files.
 - Logging: enable with `RUST_LOG=info` for debugging.
 
+## Code review
+
+Report defects that change what a user gets:
+- wrong results, panics, data loss, races, and documented behaviour that is broken;
+- coordinates that do not follow the documented convention: 0-based half-open when `coordinate_system_zero_based` is true, 1-based closed when it is false, and the same value in the schema metadata key `bio.coordinate_system_zero_based`;
+- file formats that are read or written against their standard (SAM/BAM, CRAM, VCF/BCF, BED, GFF3, GTF and so on). Quote the passage of the standard.
+
+When one reader or writer has a defect, check the sibling crates `datafusion/bio-format-*` and the other read paths of the same crate (indexed, parallel, remote) for the same one.
+
+Say for each finding which input triggers it and what comes out wrong. Do not report style, naming or formatting.
