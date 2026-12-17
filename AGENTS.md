@@ -62,7 +62,8 @@ Keep this managed block so 'openspec update' can refresh the instructions.
 Report defects that change what a user gets:
 - wrong results, panics, data loss, races, and documented behaviour that is broken;
 - coordinates that do not follow the documented convention: 0-based half-open when `coordinate_system_zero_based` is true, 1-based closed when it is false, and the same value in the schema metadata key `bio.coordinate_system_zero_based`;
-- file formats that are read or written against their standard (SAM/BAM, CRAM, VCF/BCF, BED, GFF3, GTF and so on). Quote the passage of the standard.
+- file formats that are read or written against their standard (SAM/BAM, CRAM, VCF/BCF, BED, GFF3, GTF and so on). Quote the passage of the standard;
+- security problems: unsound `unsafe` code, reads outside a buffer, unbounded memory use or endless loops from a crafted file (a length or count in the file that is trusted), credentials of object stores in logs or errors.
 
 When one reader or writer has a defect, check the sibling crates `datafusion/bio-format-*` and the other read paths of the same crate (indexed, parallel, remote) for the same one.
 
