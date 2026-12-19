@@ -13,6 +13,7 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use log::debug;
 use log::info;
+use log::warn;
 use noodles_bgzf::{r#async::io::Reader as AsyncReader, io::Reader as BgzfReader};
 use noodles_vcf as vcf;
 use opendal::FuturesBytesStream;
@@ -174,6 +175,67 @@ pub async fn get_local_vcf_reader(
     Ok(reader)
 }
 
+/// Parses a raw VCF header (all `#` lines, as returned by `header_reader`).
+///
+/// noodles refuses two structured lines with the same ID under one key for
+/// every version, but unique IDs are only required since VCFv4.3, and GATK
+/// writes such headers (e.g. two `##GATKCommandLine=<ID=ApplyVQSR,...>`).
+/// Below 4.3 the first line of a repeated ID under a non-reserved key is kept,
+/// as htslib does. From 4.3 on the error names the key and the ID.
+fn parse_vcf_header(src: &[u8]) -> Result<Header, Error> {
+    use vcf::header::parser::{Entry, ParseError};
+    use vcf::header::record::value::collection::AddError;
+    use vcf::header::{FileFormat, Parser};
+
+    let mut parser = Parser::default();
+    let mut file_format = FileFormat::default();
+    for line in src.split_inclusive(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        match parser.parse_partial(line) {
+            Ok(Entry::FileFormat(f)) => file_format = f,
+            Ok(_) => {}
+            Err(ParseError::InvalidRecordValue(AddError::DuplicateId(id))) => {
+                let line = String::from_utf8_lossy(line);
+                let key = line
+                    .strip_prefix("##")
+                    .and_then(|s| s.split_once('='))
+                    .map_or("", |(key, _)| key);
+                if file_format >= FileFormat::new(4, 3) {
+                    return Err(Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("duplicate {key} ID: {id}"),
+                    ));
+                }
+                warn!("VCF header: ignoring repeated {key} line with ID {id}, keeping the first");
+            }
+            Err(e) => return Err(Error::new(std::io::ErrorKind::InvalidData, e)),
+        }
+    }
+
+    parser
+        .finish()
+        .map_err(|e| Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Reads the VCF header from a sync reader, see [`parse_vcf_header`].
+fn read_vcf_header<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<Header, Error> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    reader.header_reader().read_to_end(&mut buf)?;
+    parse_vcf_header(&buf)
+}
+
+/// Reads the VCF header from an async reader, see [`parse_vcf_header`].
+async fn read_vcf_header_async<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut vcf::r#async::io::Reader<R>,
+) -> Result<Header, Error> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    reader.header_reader().read_to_end(&mut buf).await?;
+    parse_vcf_header(&buf)
+}
+
 /// Gets the VCF header from a local file, auto-detecting compression.
 ///
 /// # Arguments
@@ -202,15 +264,15 @@ pub async fn get_local_vcf_header(
     let header = match compression_type {
         CompressionType::BGZF => {
             let mut reader = get_local_vcf_bgzf_reader(file_path)?;
-            reader.read_header()?
+            read_vcf_header(&mut reader)?
         }
         CompressionType::GZIP => {
             let mut reader = get_local_vcf_gz_reader(file_path).await?;
-            reader.read_header().await?
+            read_vcf_header_async(&mut reader).await?
         }
         CompressionType::NONE => {
             let mut reader = get_local_vcf_reader(file_path).await?;
-            reader.read_header().await?
+            read_vcf_header_async(&mut reader).await?
         }
         _ => panic!("Compression type not supported."),
     };
@@ -307,15 +369,15 @@ pub async fn get_remote_vcf_header(
     let header = match compression_type {
         CompressionType::BGZF => {
             let mut reader = get_remote_vcf_bgzf_reader(file_path, object_storage_options).await;
-            reader.read_header().await?
+            read_vcf_header_async(&mut reader).await?
         }
         CompressionType::GZIP => {
             let mut reader = get_remote_vcf_gz_reader(file_path, object_storage_options).await?;
-            reader.read_header().await?
+            read_vcf_header_async(&mut reader).await?
         }
         CompressionType::NONE => {
             let mut reader = get_remote_vcf_reader(file_path, object_storage_options).await?;
-            reader.read_header().await?
+            read_vcf_header_async(&mut reader).await?
         }
         _ => panic!("Compression type not supported."),
     };
@@ -415,9 +477,9 @@ impl VcfRemoteReader {
     /// Returns an error if the header cannot be read
     pub async fn read_header(&mut self) -> Result<vcf::Header, Error> {
         match self {
-            VcfRemoteReader::BGZF(reader) => reader.read_header().await,
-            VcfRemoteReader::GZIP(reader) => reader.read_header().await,
-            VcfRemoteReader::PLAIN(reader) => reader.read_header().await,
+            VcfRemoteReader::BGZF(reader) => read_vcf_header_async(reader).await,
+            VcfRemoteReader::GZIP(reader) => read_vcf_header_async(reader).await,
+            VcfRemoteReader::PLAIN(reader) => read_vcf_header_async(reader).await,
         }
     }
 
@@ -433,15 +495,15 @@ impl VcfRemoteReader {
     pub async fn describe(&mut self) -> Result<arrow::array::RecordBatch, Error> {
         match self {
             VcfRemoteReader::BGZF(reader) => {
-                let header = reader.read_header().await?;
+                let header = read_vcf_header_async(reader).await?;
                 Ok(get_vcf_fields(&header).await)
             }
             VcfRemoteReader::GZIP(reader) => {
-                let header = reader.read_header().await?;
+                let header = read_vcf_header_async(reader).await?;
                 Ok(get_vcf_fields(&header).await)
             }
             VcfRemoteReader::PLAIN(reader) => {
-                let header = reader.read_header().await?;
+                let header = read_vcf_header_async(reader).await?;
                 Ok(get_vcf_fields(&header).await)
             }
         }
@@ -522,9 +584,9 @@ impl VcfLocalReader {
     /// Returns an error if the header cannot be read
     pub async fn read_header(&mut self) -> Result<vcf::Header, Error> {
         match self {
-            VcfLocalReader::BGZF(reader) => reader.read_header(),
-            VcfLocalReader::GZIP(reader) => reader.read_header().await,
-            VcfLocalReader::PLAIN(reader) => reader.read_header().await,
+            VcfLocalReader::BGZF(reader) => read_vcf_header(reader),
+            VcfLocalReader::GZIP(reader) => read_vcf_header_async(reader).await,
+            VcfLocalReader::PLAIN(reader) => read_vcf_header_async(reader).await,
         }
     }
 
@@ -553,15 +615,15 @@ impl VcfLocalReader {
     pub async fn describe(&mut self) -> Result<arrow::array::RecordBatch, Error> {
         match self {
             VcfLocalReader::BGZF(reader) => {
-                let header = reader.read_header()?;
+                let header = read_vcf_header(reader)?;
                 Ok(get_vcf_fields(&header).await)
             }
             VcfLocalReader::GZIP(reader) => {
-                let header = reader.read_header().await?;
+                let header = read_vcf_header_async(reader).await?;
                 Ok(get_vcf_fields(&header).await)
             }
             VcfLocalReader::PLAIN(reader) => {
-                let header = reader.read_header().await?;
+                let header = read_vcf_header_async(reader).await?;
                 Ok(get_vcf_fields(&header).await)
             }
         }
@@ -581,8 +643,8 @@ impl VcfSyncReader {
     /// Reads the VCF header.
     pub fn read_header(&mut self) -> std::io::Result<Header> {
         match self {
-            VcfSyncReader::Bgzf(r) => r.read_header(),
-            VcfSyncReader::Plain(r) => r.read_header(),
+            VcfSyncReader::Bgzf(r) => read_vcf_header(r),
+            VcfSyncReader::Plain(r) => read_vcf_header(r),
         }
     }
 
@@ -828,7 +890,7 @@ impl IndexedVcfReader {
         let index = noodles_tabix::fs::read(index_path)?;
         let inner = noodles_bgzf::io::Reader::new(File::open(file_path)?);
         let mut reader = vcf::io::Reader::new(inner);
-        let header = reader.read_header()?;
+        let header = read_vcf_header(&mut reader)?;
         Ok(Self {
             reader,
             index,
