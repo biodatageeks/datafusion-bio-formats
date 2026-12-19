@@ -4,7 +4,8 @@ This document describes how to create a new release for datafusion-bio-formats.
 
 ## Prerequisites
 
-- You must have write access to the repository
+- You must have write access to the repository, to start the workflow
+- The environment `release` must exist, with the secrets `RELEASE_APP_ID` and `RELEASE_APP_KEY` of the GitHub App `biodatageeks-release`. The workflow pushes `master` and the tag as this App, not as you
 - The workflow can only be triggered from the `master` branch
 - All tests and checks must pass
 
@@ -21,6 +22,14 @@ This document describes how to create a new release for datafusion-bio-formats.
    - **major**: Breaking changes (0.1.0 → 1.0.0)
 5. Optionally mark as pre-release
 6. Click "Run workflow"
+
+### 2. Patch Release by the Bug-Fix Pipeline
+
+After it has merged fixes, the bug-fix pipeline starts the same workflow with the event `repository_dispatch` of the type `bug-pipeline-release`. This is always a patch release.
+
+### One Release at a Time
+
+A release waits while another one runs. GitHub keeps only one waiting run: a newer one cancels it. If your release was cancelled while it waited, start it again. If `master` is already released, the workflow ends without a new release.
 
 ### What the Workflow Does
 
@@ -63,6 +72,8 @@ Publishing to crates.io is currently disabled in the workflow. To enable it:
 
 ## Rollback
 
+The maintainer will switch on rulesets for `master` and the `v*` tags. From then on only admins can do these steps.
+
 If you need to roll back a release:
 
 1. Delete the tag locally and remotely:
@@ -86,6 +97,14 @@ Make sure you're running the workflow from the `master` branch, not `main` or an
 ### Tests fail during release
 
 The workflow will abort if any tests fail. Fix the issues and try again.
+
+### Only the GitHub Release is missing
+
+`master` and the tag are pushed together or not at all. If the step after that fails, do not run the workflow again: it would find nothing to release. Add the GitHub Release by hand. The log of the failed step shows this command with the right values:
+
+```bash
+gh release create v0.2.0 --repo biodatageeks/datafusion-bio-formats --verify-tag --title 'Release v0.2.0' --generate-notes
+```
 
 ### Tag already exists
 
