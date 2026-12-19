@@ -68,11 +68,11 @@ Publishing to crates.io is currently disabled in the workflow. To enable it:
 1. Add a `CARGO_TOKEN` secret to your GitHub repository:
    - Go to Settings → Secrets and variables → Actions
    - Add a new secret named `CARGO_TOKEN` with your crates.io API token
-2. Uncomment the "Publish to crates.io" step in `.github/workflows/release.yml`
+2. Move the commented "Publish to crates.io" step of `.github/workflows/release.yml` into a job of its own that runs after `publish`. Do not uncomment it in `publish`: that job holds the key of the release App and must not run cargo
 
 ## Rollback
 
-The maintainer will switch on rulesets for `master` and the `v*` tags. From then on only admins can do these steps.
+The maintainer will switch on rulesets for `master` and the `v*` tags. From then on only admins can delete a tag or push to `master`. Others can open a pull request that reverts the version bump.
 
 If you need to roll back a release:
 
@@ -100,7 +100,7 @@ The workflow will abort if any tests fail. Fix the issues and try again.
 
 ### Only the GitHub Release is missing
 
-`master` and the tag are pushed together or not at all. If the step after that fails, do not run the workflow again: it would find nothing to release. Add the GitHub Release by hand. The log of the failed step shows this command with the right values:
+`master` and the tag are pushed together or not at all. If the step after that fails, do not run the workflow again: it finds nothing to release, or makes the next release if `master` has moved, and this one stays missing. Add the GitHub Release by hand. The log of the failed step shows this command with the right values:
 
 ```bash
 gh release create v0.2.0 --repo biodatageeks/datafusion-bio-formats --verify-tag --title 'Release v0.2.0' --generate-notes
