@@ -708,9 +708,6 @@ fn info_array_error(key: &str, error: std::io::Error) -> datafusion::arrow::erro
     ))
 }
 
-/// Error for a malformed FORMAT value element. As with INFO arrays, missing
-/// elements decode as `Ok(None)` and stay null; only undecodable data reaches
-/// this path and must fail the scan rather than surface as plausible nulls.
 /// Writes a GT value as a VCF string into a reusable buffer.
 ///
 /// Since VCF 4.4 the first allele may carry its own phasing indicator. When it
@@ -751,6 +748,9 @@ fn write_genotype(
     Ok(())
 }
 
+/// Error for a malformed FORMAT value element. As with INFO arrays, missing
+/// elements decode as `Ok(None)` and stay null; only undecodable data reaches
+/// this path and must fail the scan rather than surface as plausible nulls.
 fn format_value_error(key: &str, error: std::io::Error) -> datafusion::arrow::error::ArrowError {
     datafusion::arrow::error::ArrowError::InvalidArgumentError(format!(
         "Error reading FORMAT field '{key}': {error}"
