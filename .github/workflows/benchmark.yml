@@ -29,10 +29,6 @@ on:
         required: false
         type: string
 
-  push:
-    tags:
-      - 'v*.*.*'
-
 permissions:
   contents: write
   pages: write
