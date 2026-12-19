@@ -868,10 +868,29 @@ fn get_variant_end(record: &dyn Record, header: &Header) -> u32 {
             .map(|c| c.unwrap())
             .all(|c| c.eq("A") || c.eq("C") || c.eq("G") || c.eq("T"))
     {
-        record.variant_start().unwrap().unwrap().get() as u32
+        match record.variant_start() {
+            Some(start) => start.unwrap().get() as u32,
+            // POS 0 (telomere): noodles uses a virtual start of 1, as in `variant_end`.
+            None => 1,
+        }
     } else {
         record.variant_end(header).unwrap().get() as u32
     }
+}
+
+/// Returns the 1-based POS of a record. POS 0 (a telomere) has no variant start
+/// in noodles; like a BCF record without a position, it is refused with an error.
+fn variant_start_1based(record: &noodles_vcf::Record) -> Result<u32, DataFusionError> {
+    record
+        .variant_start()
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Missing variant start: VCF record on {} has POS 0, which is not supported",
+                record.reference_sequence_name()
+            ))
+        })?
+        .map(|pos| pos.get() as u32)
+        .map_err(|e| DataFusionError::Execution(format!("VCF position error: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,7 +986,7 @@ async fn get_local_vcf(
             let record = result?;
 
             let start_val = if needs_start {
-                let start_pos_1based = record.variant_start().unwrap()?.get() as u32;
+                let start_pos_1based = variant_start_1based(&record)?;
                 Some(if coordinate_system_zero_based {
                     start_pos_1based - 1
                 } else {
@@ -1206,15 +1225,7 @@ async fn get_local_vcf_sync(
                 Ok(0) => break, // EOF
                 Ok(_) => {
                     let start_val = if needs_start {
-                        let start_pos_1based = record
-                            .variant_start()
-                            .ok_or_else(|| {
-                                DataFusionError::Execution("Missing variant start".to_string())
-                            })?
-                            .map_err(|e| {
-                                DataFusionError::Execution(format!("VCF position error: {e}"))
-                            })?
-                            .get() as u32;
+                        let start_pos_1based = variant_start_1based(&record)?;
                         Some(if coordinate_system_zero_based {
                             start_pos_1based - 1
                         } else {
@@ -1506,7 +1517,7 @@ async fn get_remote_vcf_stream(
             let record = result?;
 
             let start_val = if needs_start {
-                let start_pos_1based = record.variant_start().unwrap()?.get() as u32;
+                let start_pos_1based = variant_start_1based(&record)?;
                 Some(if coordinate_system_zero_based {
                     start_pos_1based - 1
                 } else {
@@ -3099,15 +3110,7 @@ async fn get_indexed_vcf_stream(
                     region_start_1based.is_some() || region_end_1based.is_some();
                 let needs_start = needs_start_for_filters || needs_start_for_region;
                 let (start_pos, start_val) = if needs_start {
-                    let start_pos = record
-                        .variant_start()
-                        .ok_or_else(|| {
-                            DataFusionError::Execution("Missing variant start".to_string())
-                        })?
-                        .map_err(|e| {
-                            DataFusionError::Execution(format!("VCF position error: {e}"))
-                        })?
-                        .get() as u32;
+                    let start_pos = variant_start_1based(&record)?;
                     let start_val = if coordinate_system_zero_based {
                         start_pos - 1
                     } else {
