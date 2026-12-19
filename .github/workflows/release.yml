@@ -154,6 +154,8 @@ jobs:
 
 
           def refuse(reason):
+              # The runner reads "##[" anywhere in a line as a command.
+              reason = reason.replace("##[", "## [")
               sys.exit(f"Refused, nothing was pushed: {reason}")
 
 
@@ -214,7 +216,11 @@ jobs:
           if git("rev-parse", "HEAD").decode().strip() != commit:
               refuse(f"master has moved since {commit} was tested")
 
-          git("apply", "--cached", str(Path(os.environ["RELEASE_DIR"]) / "release.patch"))
+          # What git says can hold text of the patch, so it is not printed as it is.
+          patch = str(Path(os.environ["RELEASE_DIR"]) / "release.patch")
+          applied = subprocess.run(["git", "apply", "--cached", "--whitespace=nowarn", patch], capture_output=True)
+          if applied.returncode:
+              refuse(f"the patch does not apply: {applied.stderr[:500]!r}")
           raw = git("diff", "--cached", "--raw", "--no-renames", "-z", "HEAD").decode().split("\0")
           before, after = {}, {}
           for info, path in zip(raw[::2], raw[1::2]):
@@ -232,15 +238,25 @@ jobs:
                   old = document["package"]["version"]
                   crates[document["package"]["name"]] = (old, bump(old))
 
+          # The crates of this repository are the entries of Cargo.lock without a source.
+          if "Cargo.lock" not in before:
+              refuse("the patch leaves out Cargo.lock")
+          local = {entry["name"] for entry in before["Cargo.lock"]["package"] if "source" not in entry}
+          if crates.keys() != local:
+              refuse(f"not the crates of Cargo.lock: {sorted(crates.keys() ^ local)}")
+
+          # Wherever the old version of such a crate stands, the new one must follow.
+          # Everything else must stay as it is.
           for path, document in before.items():
               old, new = values(document), values(after[path])
               for at in {**old, **new}:
-                  if old.get(at) == new.get(at):
-                      continue
-                  expected = crates.get(crate_of(path, document, at)) if at in old else None
-                  if expected is None or (old[at], new.get(at)) != tuple(("str", v) for v in expected):
+                  expected = old.get(at)
+                  was, becomes = crates.get(crate_of(path, document, at) if at in old else None, (None, None))
+                  if expected == ("str", was):
+                      expected = ("str", becomes)
+                  if new.get(at) != expected:
                       place = ".".join(map(str, at))
-                      refuse(f"{path}: {place!r} changes from {old.get(at)} to {new.get(at)}")
+                      refuse(f"{path}: {place!r} is {new.get(at)}, expected {expected}")
 
           core = os.environ["CORE_MANIFEST"]
           if core not in after or after[core]["package"]["version"] != version:
