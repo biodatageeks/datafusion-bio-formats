@@ -349,6 +349,87 @@ pub async fn get_header(
     Ok(header)
 }
 
+/// The error a VCF reader gives for a compression it cannot read.
+fn unsupported_compression(compression_type: CompressionType) -> Error {
+    Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("compression type {compression_type:?} is not supported for VCF"),
+    )
+}
+
+/// How many leading records [`scan_undeclared_format_keys`] reads at most.
+pub const UNDECLARED_FORMAT_SCAN_RECORDS: usize = 1000;
+
+/// How many bytes of record lines [`scan_undeclared_format_keys`] reads at
+/// most, so a cohort VCF with many samples per record still costs a
+/// bounded amount at schema time. The record that crosses the budget is the
+/// last one read.
+pub const UNDECLARED_FORMAT_SCAN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Returns the FORMAT keys that the leading records of a text VCF use but
+/// `header` does not declare, in first-seen order.
+///
+/// The schema is built from the header, so a key without a `##FORMAT` line
+/// would otherwise get no column, and its values would be dropped without a
+/// word. htslib accepts such files with a warning and declares the key
+/// itself; this lets the reader do the same. Only a prefix is read (at most
+/// `max_records` records and about `max_bytes` bytes), because a full pass
+/// over a whole-genome file at schema time costs as much as the query: a key
+/// that first appears later still gets no column.
+///
+/// Every read error is returned, a record that does not parse included: a
+/// scan cut short would leave a schema missing keys the query then drops.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read.
+pub async fn scan_undeclared_format_keys(
+    file_path: String,
+    object_storage_options: Option<ObjectStorageOptions>,
+    header: &Header,
+    max_records: usize,
+    max_bytes: usize,
+) -> Result<Vec<String>, Error> {
+    let opts = object_storage_options.unwrap_or_default();
+    let mut undeclared: Vec<String> = Vec::new();
+    let mut bytes_read = 0;
+    // Takes a record and the bytes its line used, and returns whether the
+    // scan should go on.
+    let mut collect = |record: &Record, line_bytes: usize| -> bool {
+        for key in record.samples().keys().iter() {
+            if !header.formats().contains_key(key) && !undeclared.iter().any(|k| k == key) {
+                undeclared.push(key.to_string());
+            }
+        }
+        bytes_read += line_bytes;
+        bytes_read < max_bytes
+    };
+    let mut record = Record::default();
+    match get_storage_type(file_path.clone()) {
+        StorageType::LOCAL => {
+            let mut reader = VcfLocalReader::try_new(file_path, opts).await?;
+            reader.read_header().await?;
+            for _ in 0..max_records {
+                let line_bytes = reader.read_record(&mut record).await?;
+                if line_bytes == 0 || !collect(&record, line_bytes) {
+                    break;
+                }
+            }
+        }
+        _ => {
+            let mut reader = VcfRemoteReader::try_new(file_path, opts).await?;
+            reader.read_header().await?;
+            for _ in 0..max_records {
+                let line_bytes = reader.read_record(&mut record).await?;
+                if line_bytes == 0 || !collect(&record, line_bytes) {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(undeclared)
+}
+
 /// Unified reader for remote VCF files with multiple compression format support.
 ///
 /// This enum handles BGZF, GZIP, and uncompressed remote VCF files from cloud storage.
@@ -404,6 +485,42 @@ impl VcfRemoteReader {
         }
     }
 
+    /// Opens a remote VCF reader like [`VcfRemoteReader::new`], but returns
+    /// an error where `new` panics: when the file cannot be opened, or its
+    /// compression is not one a VCF reader supports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the compression cannot be detected, the file
+    /// cannot be opened, or the compression is not supported.
+    pub async fn try_new(
+        file_path: String,
+        object_storage_options: ObjectStorageOptions,
+    ) -> Result<Self, Error> {
+        let compression_type = get_compression_type(
+            file_path.clone(),
+            object_storage_options.clone().compression_type,
+            object_storage_options.clone(),
+        )
+        .await
+        .map_err(Error::other)?;
+        match compression_type {
+            CompressionType::BGZF => {
+                let inner = get_remote_stream_bgzf_async(file_path, object_storage_options)
+                    .await
+                    .map_err(Error::other)?;
+                Ok(VcfRemoteReader::BGZF(vcf::r#async::io::Reader::new(inner)))
+            }
+            CompressionType::GZIP => Ok(VcfRemoteReader::GZIP(
+                get_remote_vcf_gz_reader(file_path, object_storage_options).await?,
+            )),
+            CompressionType::NONE => Ok(VcfRemoteReader::PLAIN(
+                get_remote_vcf_reader(file_path, object_storage_options).await?,
+            )),
+            other => Err(unsupported_compression(other)),
+        }
+    }
+
     /// Reads the VCF header.
     ///
     /// # Returns
@@ -418,6 +535,23 @@ impl VcfRemoteReader {
             VcfRemoteReader::BGZF(reader) => reader.read_header().await,
             VcfRemoteReader::GZIP(reader) => reader.read_header().await,
             VcfRemoteReader::PLAIN(reader) => reader.read_header().await,
+        }
+    }
+
+    /// Reads one record into `record`, as noodles' `read_record` does.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes read, 0 at the end of the file
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read
+    pub async fn read_record(&mut self, record: &mut Record) -> Result<usize, Error> {
+        match self {
+            VcfRemoteReader::BGZF(reader) => reader.read_record(record).await,
+            VcfRemoteReader::GZIP(reader) => reader.read_record(record).await,
+            VcfRemoteReader::PLAIN(reader) => reader.read_record(record).await,
         }
     }
 
@@ -511,6 +645,39 @@ impl VcfLocalReader {
         }
     }
 
+    /// Opens a local VCF reader like [`VcfLocalReader::new`], but returns an
+    /// error where `new` panics: when the file cannot be opened, or its
+    /// compression is not one a VCF reader supports.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the compression cannot be detected, the file
+    /// cannot be opened, or the compression is not supported.
+    pub async fn try_new(
+        file_path: String,
+        object_storage_options: ObjectStorageOptions,
+    ) -> Result<Self, Error> {
+        let compression_type = get_compression_type(
+            file_path.clone(),
+            object_storage_options.clone().compression_type,
+            object_storage_options.clone(),
+        )
+        .await
+        .map_err(Error::other)?;
+        match compression_type {
+            CompressionType::BGZF => {
+                Ok(VcfLocalReader::BGZF(get_local_vcf_bgzf_reader(file_path)?))
+            }
+            CompressionType::GZIP => Ok(VcfLocalReader::GZIP(
+                get_local_vcf_gz_reader(file_path).await?,
+            )),
+            CompressionType::NONE => Ok(VcfLocalReader::PLAIN(
+                get_local_vcf_reader(file_path).await?,
+            )),
+            other => Err(unsupported_compression(other)),
+        }
+    }
+
     /// Reads the VCF header.
     ///
     /// # Returns
@@ -538,6 +705,23 @@ impl VcfLocalReader {
             VcfLocalReader::BGZF(reader) => stream::iter(reader.records()).boxed(),
             VcfLocalReader::GZIP(reader) => reader.records().boxed(),
             VcfLocalReader::PLAIN(reader) => reader.records().boxed(),
+        }
+    }
+
+    /// Reads one record into `record`, as noodles' `read_record` does.
+    ///
+    /// # Returns
+    ///
+    /// The number of bytes read, 0 at the end of the file
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record cannot be read
+    pub async fn read_record(&mut self, record: &mut Record) -> Result<usize, Error> {
+        match self {
+            VcfLocalReader::BGZF(reader) => reader.read_record(record),
+            VcfLocalReader::GZIP(reader) => reader.read_record(record).await,
+            VcfLocalReader::PLAIN(reader) => reader.read_record(record).await,
         }
     }
 

@@ -39,6 +39,14 @@ pub const CORE_FIELD_COUNT: usize = 8;
 /// The `##fileformat` written when the schema names none.
 pub const DEFAULT_VCF_FILE_FORMAT: &str = "VCFv4.3";
 
+/// Escapes a header `Description` value for a double-quoted field: VCF 4.3
+/// §1.4 escapes `"` and `\` with a backslash. Descriptions arrive here
+/// unescaped (noodles unescapes them on read), so writing them back verbatim
+/// would end the quoted value early and make the line unparseable.
+fn escape_description(description: &str) -> String {
+    description.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// The `##fileformat` version [`build_vcf_header_lines`] writes for `schema`:
 /// `bio.vcf.file_format` when set, which also replaces a captured source line;
 /// otherwise the captured `##fileformat` line, then [`DEFAULT_VCF_FILE_FORMAT`].
@@ -119,7 +127,8 @@ pub fn build_vcf_header_lines(
                 // PASS is implicit
                 lines.push(format!(
                     "##FILTER=<ID={},Description=\"{}\">",
-                    filter.id, filter.description
+                    filter.id,
+                    escape_description(&filter.description)
                 ));
             }
         }
@@ -146,7 +155,8 @@ pub fn build_vcf_header_lines(
         for alt in alts {
             lines.push(format!(
                 "##ALT=<ID={},Description=\"{}\">",
-                alt.id, alt.description
+                alt.id,
+                escape_description(&alt.description)
             ));
         }
     }
@@ -162,7 +172,8 @@ pub fn build_vcf_header_lines(
             let (vcf_type, number, description) = get_info_field_metadata(field, info_name);
 
             lines.push(format!(
-                "##INFO=<ID={info_name},Number={number},Type={vcf_type},Description=\"{description}\">"
+                "##INFO=<ID={info_name},Number={number},Type={vcf_type},Description=\"{}\">",
+                escape_description(&description)
             ));
         }
     }
@@ -181,7 +192,8 @@ pub fn build_vcf_header_lines(
             let (vcf_type, number, description) = get_format_field_metadata(field, format_name);
 
             lines.push(format!(
-                "##FORMAT=<ID={format_name},Number={number},Type={vcf_type},Description=\"{description}\">"
+                "##FORMAT=<ID={format_name},Number={number},Type={vcf_type},Description=\"{}\">",
+                escape_description(&description)
             ));
         }
     }
@@ -368,7 +380,8 @@ fn passthrough_header_lines(
             current.push(CurrentDeclaration {
                 rendered: format!(
                     "##FILTER=<ID={},Description=\"{}\">",
-                    filter.id, filter.description
+                    filter.id,
+                    escape_description(&filter.description)
                 ),
                 kind: "##FILTER=",
                 compare: vec![("Description", Some(filter.description))],
@@ -411,7 +424,11 @@ fn passthrough_header_lines(
                 continue;
             }
             current.push(CurrentDeclaration {
-                rendered: format!("##ALT=<ID={},Description=\"{}\">", alt.id, alt.description),
+                rendered: format!(
+                    "##ALT=<ID={},Description=\"{}\">",
+                    alt.id,
+                    escape_description(&alt.description)
+                ),
                 kind: "##ALT=",
                 compare: vec![("Description", Some(alt.description))],
                 id: alt.id,
@@ -432,7 +449,8 @@ fn passthrough_header_lines(
         let (vcf_type, number, description) = get_info_field_metadata(schema.field(idx), name);
         current.push(CurrentDeclaration {
             rendered: format!(
-                "##INFO=<ID={name},Number={number},Type={vcf_type},Description=\"{description}\">"
+                "##INFO=<ID={name},Number={number},Type={vcf_type},Description=\"{}\">",
+                escape_description(&description)
             ),
             kind: "##INFO=",
             id: name.clone(),
@@ -454,7 +472,8 @@ fn passthrough_header_lines(
         let (vcf_type, number, description) = get_format_field_metadata(field, name);
         current.push(CurrentDeclaration {
             rendered: format!(
-                "##FORMAT=<ID={name},Number={number},Type={vcf_type},Description=\"{description}\">"
+                "##FORMAT=<ID={name},Number={number},Type={vcf_type},Description=\"{}\">",
+                escape_description(&description)
             ),
             kind: "##FORMAT=",
             id: name.clone(),
