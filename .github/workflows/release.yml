@@ -17,81 +17,253 @@ on:
         required: false
         type: boolean
         default: false
+  # The bug-fix pipeline asks for a patch release. A payload is ignored.
+  repository_dispatch:
+    types: [bug-pipeline-release]
 
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  VERSION_TYPE: ${{ github.event_name == 'repository_dispatch' && 'patch' || inputs.version_type }}
+
+# `test` runs the code of this repository and has no secret. `publish` has the key
+# of the release App, which may push to master. It runs no cargo, no tests and no
+# code of this repository, and it trusts nothing that `test` hands over.
 jobs:
-  release:
+  test:
     runs-on: ubuntu-22.04
     # Only run on master branch
     if: github.ref == 'refs/heads/master'
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      skip: ${{ steps.released.outputs.skip }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
         with:
+          # The newest commit, also if this run had to wait for another release.
+          ref: master
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Stop if master is already released
+        id: released
+        run: |
+          TAGS=$(git tag --points-at HEAD --list 'v*')
+          if [ -n "$TAGS" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Nothing to release: master is already $TAGS" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Setup Rust
+        if: steps.released.outputs.skip != 'true'
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: 'clippy, rustfmt'
 
       - name: Install cargo-edit for version bumping
+        if: steps.released.outputs.skip != 'true'
         run: cargo install cargo-edit --version 0.12.3 --locked
 
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-      - name: Get current version
-        id: current_version
-        run: |
-          CURRENT_VERSION=$(grep -m 1 '^version = ' datafusion/bio-format-core/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          echo "version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
-          echo "Current version: $CURRENT_VERSION"
-
       - name: Bump version in all crates
-        id: bump_version
+        if: steps.released.outputs.skip != 'true'
         run: |
           # Bump version once - cargo set-version updates all workspace members
           echo "Bumping version for all workspace members"
-          cargo set-version --manifest-path datafusion/bio-format-core/Cargo.toml --bump ${{ inputs.version_type }}
-
-          # Get the new version
-          NEW_VERSION=$(grep -m 1 '^version = ' datafusion/bio-format-core/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          echo "version=$NEW_VERSION" >> $GITHUB_OUTPUT
-          echo "New version: $NEW_VERSION"
+          cargo set-version --manifest-path datafusion/bio-format-core/Cargo.toml --bump "$VERSION_TYPE"
 
       - name: Update Cargo.lock
+        if: steps.released.outputs.skip != 'true'
         run: cargo check --all
 
       - name: Run tests
+        if: steps.released.outputs.skip != 'true'
         run: cargo test --all
 
       - name: Run clippy
+        if: steps.released.outputs.skip != 'true'
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Build documentation
+        if: steps.released.outputs.skip != 'true'
         run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: "-D warnings"
 
-      - name: Commit version bump
+      - name: Write the release patch
+        if: steps.released.outputs.skip != 'true'
         run: |
-          git add -A
-          git commit -m "chore: release v${{ steps.bump_version.outputs.version }}"
+          mkdir "$RUNNER_TEMP/release"
+          git diff --binary --no-renames HEAD > "$RUNNER_TEMP/release/release.patch"
+          git rev-parse HEAD > "$RUNNER_TEMP/release/commit"
+          grep -m 1 '^version = ' datafusion/bio-format-core/Cargo.toml | sed 's/version = "\(.*\)"/\1/' > "$RUNNER_TEMP/release/version"
+          cat "$RUNNER_TEMP/release/commit" "$RUNNER_TEMP/release/version" "$RUNNER_TEMP/release/release.patch"
 
-      - name: Create and push tag
+      - name: Upload the release patch
+        if: steps.released.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+
+  publish:
+    needs: test
+    if: needs.test.outputs.skip != 'true'
+    # The check needs Python 3.11 or newer for tomllib.
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download the release patch
+        uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+
+      # Applies the patch to the index only, so nothing from it is written to the
+      # working tree. -I keeps Python from importing modules of the repository.
+      - name: Check that the patch only bumps versions
+        id: check
+        shell: python3 -I {0}
+        env:
+          CORE_MANIFEST: datafusion/bio-format-core/Cargo.toml
+          RELEASE_DIR: ${{ runner.temp }}/release
         run: |
-          git tag -a "v${{ steps.bump_version.outputs.version }}" -m "Release v${{ steps.bump_version.outputs.version }}"
-          git push origin master
-          git push origin "v${{ steps.bump_version.outputs.version }}"
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+          from pathlib import Path
+
+
+          def refuse(reason):
+              sys.exit(f"Refused, nothing was pushed: {reason}")
+
+
+          def git(*args):
+              return subprocess.run(["git", *args], check=True, stdout=subprocess.PIPE).stdout
+
+
+          def handed_over(name, pattern):
+              text = (Path(os.environ["RELEASE_DIR"]) / name).read_text().strip()
+              if not re.fullmatch(pattern, text):
+                  refuse(f"{name} is malformed: {text[:80]!r}")
+              return text
+
+
+          def bump(version):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+                  refuse(f"cannot bump the version {version!r}")
+              major, minor, patch = map(int, version.split("."))
+              return {
+                  "patch": f"{major}.{minor}.{patch + 1}",
+                  "minor": f"{major}.{minor + 1}.0",
+                  "major": f"{major + 1}.0.0",
+              }[os.environ["VERSION_TYPE"]]
+
+
+          def values(node, at=()):
+              """Every table, list and value of a document by its place, with its type."""
+              if isinstance(node, dict):
+                  children = node.items()
+              elif isinstance(node, list):
+                  children = enumerate(node)
+              else:
+                  return {at: (type(node).__name__, node)}
+              found = {at: (type(node).__name__, None)}
+              for key, child in children:
+                  found |= values(child, (*at, key))
+              return found
+
+
+          def crate_of(path, document, at):
+              """The crate of this repository whose version stands at this place."""
+              if at[-1:] != ("version",):
+                  return None
+              table = document
+              for key in at[:-1]:
+                  table = table[key]
+              if path == "Cargo.lock":
+                  return table["name"] if at[0] == "package" and "source" not in table else None
+              if at == ("package", "version"):
+                  return table["name"]
+              if len(at) > 2 and at[-3].endswith("dependencies") and "path" in table:
+                  return table.get("package", at[-2])
+              return None
+
+
+          commit = handed_over("commit", r"[0-9a-f]{40}")
+          version = handed_over("version", r"[0-9]+\.[0-9]+\.[0-9]+")
+          if git("rev-parse", "HEAD").decode().strip() != commit:
+              refuse(f"master has moved since {commit} was tested")
+
+          git("apply", "--cached", str(Path(os.environ["RELEASE_DIR"]) / "release.patch"))
+          raw = git("diff", "--cached", "--raw", "--no-renames", "-z", "HEAD").decode().split("\0")
+          before, after = {}, {}
+          for info, path in zip(raw[::2], raw[1::2]):
+              if path != "Cargo.lock" and path.split("/")[-1] != "Cargo.toml":
+                  refuse(f"the patch touches {path!r}")
+              old_mode, new_mode, _, _, status = info.split()
+              if (old_mode, new_mode, status) != (":100644", "100644", "M"):
+                  refuse(f"the patch does more than edit {path!r}: {info}")
+              before[path] = tomllib.loads(git("show", f"HEAD:{path}").decode())
+              after[path] = tomllib.loads(git("show", f":{path}").decode())
+
+          crates = {}
+          for path, document in before.items():
+              if path != "Cargo.lock" and "package" in document:
+                  old = document["package"]["version"]
+                  crates[document["package"]["name"]] = (old, bump(old))
+
+          for path, document in before.items():
+              old, new = values(document), values(after[path])
+              for at in {**old, **new}:
+                  if old.get(at) == new.get(at):
+                      continue
+                  expected = crates.get(crate_of(path, document, at)) if at in old else None
+                  if expected is None or (old[at], new.get(at)) != tuple(("str", v) for v in expected):
+                      place = ".".join(map(str, at))
+                      refuse(f"{path}: {place!r} changes from {old.get(at)} to {new.get(at)}")
+
+          core = os.environ["CORE_MANIFEST"]
+          if core not in after or after[core]["package"]["version"] != version:
+              refuse(f"{core} does not get the version {version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"previous={before[core]['package']['version']}", file=output)
+              print(f"version={version}", file=output)
+          print(f"{len(before)} files, only versions change. Release v{version} of {commit}.")
+
+      - name: Commit version bump and tag it
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # The index holds the checked patch.
+          git commit --quiet -m "chore: release v$VERSION"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
 
       - name: Generate changelog
-        id: changelog
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
           # Get the previous tag
           PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
@@ -100,31 +272,47 @@ jobs:
             echo "First release - no previous tag found"
             CHANGELOG="First release of datafusion-bio-formats"
           else
-            echo "Generating changelog from $PREV_TAG to v${{ steps.bump_version.outputs.version }}"
-            CHANGELOG=$(git log ${PREV_TAG}..HEAD --pretty=format:"- %s (%h)" --no-merges)
+            echo "Generating changelog from $PREV_TAG to v$VERSION"
+            CHANGELOG=$(git log "$PREV_TAG..HEAD" --pretty=format:"- %s (%h)" --no-merges)
           fi
 
-          # Save changelog to file
-          echo "$CHANGELOG" > /tmp/changelog.md
-          echo "## What's Changed" >> /tmp/release_notes.md
-          echo "" >> /tmp/release_notes.md
-          echo "$CHANGELOG" >> /tmp/release_notes.md
-          echo "" >> /tmp/release_notes.md
-          echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...v${{ steps.bump_version.outputs.version }}" >> /tmp/release_notes.md
+          {
+            echo "## What's Changed"
+            echo ""
+            echo "$CHANGELOG"
+            echo ""
+            echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/compare/$PREV_TAG...v$VERSION"
+          } > "$RUNNER_TEMP/release_notes.md"
+
+      - name: Get a token of the release App
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_KEY }}
+          permission-contents: write
+
+      # Without force: if master has moved, the push is refused and the job fails.
+      - name: Push master, then the tag
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          gh auth setup-git
+          git push origin HEAD:refs/heads/master
+          git push origin "refs/tags/v$VERSION"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: v${{ steps.bump_version.outputs.version }}
-          name: Release v${{ steps.bump_version.outputs.version }}
-          body_path: /tmp/release_notes.md
-          draft: false
-          prerelease: ${{ inputs.pre_release }}
-          generate_release_notes: false
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+          PRE_RELEASE: ${{ inputs.pre_release || false }}
+        run: |
+          gh release create "v$VERSION" --verify-tag --title "Release v$VERSION" \
+            --notes-file "$RUNNER_TEMP/release_notes.md" --prerelease="$PRE_RELEASE"
 
-      # Optional: Publish to crates.io (uncomment when ready)
+      # Optional: Publish to crates.io (uncomment when ready, in a job of its own:
+      # this one runs no cargo)
       # - name: Publish to crates.io
       #   run: |
       #     # Publish crates in dependency order
@@ -140,13 +328,19 @@ jobs:
       #     CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
 
       - name: Summary
+        env:
+          PREVIOUS: ${{ steps.check.outputs.previous }}
+          VERSION: ${{ steps.check.outputs.version }}
+          PRE_RELEASE: ${{ inputs.pre_release || false }}
         run: |
-          echo "## Release Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Previous Version**: ${{ steps.current_version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **New Version**: ${{ steps.bump_version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Version Bump**: ${{ inputs.version_type }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Pre-release**: ${{ inputs.pre_release }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Tag**: v${{ steps.bump_version.outputs.version }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "✅ Release created successfully!" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Release Summary"
+            echo ""
+            echo "- **Previous Version**: $PREVIOUS"
+            echo "- **New Version**: $VERSION"
+            echo "- **Version Bump**: $VERSION_TYPE"
+            echo "- **Pre-release**: $PRE_RELEASE"
+            echo "- **Tag**: v$VERSION"
+            echo ""
+            echo "✅ Release created successfully!"
+          } >> "$GITHUB_STEP_SUMMARY"
