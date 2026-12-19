@@ -711,6 +711,46 @@ fn info_array_error(key: &str, error: std::io::Error) -> datafusion::arrow::erro
 /// Error for a malformed FORMAT value element. As with INFO arrays, missing
 /// elements decode as `Ok(None)` and stay null; only undecodable data reaches
 /// this path and must fail the scan rather than surface as plausible nulls.
+/// Writes a GT value as a VCF string into a reusable buffer.
+///
+/// Since VCF 4.4 the first allele may carry its own phasing indicator. When it
+/// is omitted it is implicitly `/` if any later indicator is `/`, and `|`
+/// otherwise, so the first indicator is written only when it differs from that
+/// implicit one.
+fn write_genotype(
+    buf: &mut String,
+    genotype: &dyn noodles_vcf::variant::record::samples::series::value::Genotype,
+) -> std::io::Result<()> {
+    buf.clear();
+    let mut first_phasing = None;
+    let mut implicit_first_phasing = Phasing::Phased;
+    for result in genotype.iter() {
+        let (_, phasing) = result?;
+        if first_phasing.is_none() {
+            first_phasing = Some(phasing);
+        } else if phasing == Phasing::Unphased {
+            implicit_first_phasing = Phasing::Unphased;
+        }
+    }
+
+    for (i, result) in genotype.iter().enumerate() {
+        let (allele, phasing) = result?;
+        if i > 0 || first_phasing != Some(implicit_first_phasing) {
+            match phasing {
+                Phasing::Phased => buf.push('|'),
+                Phasing::Unphased => buf.push('/'),
+            }
+        }
+        match allele {
+            Some(a) => {
+                let _ = write!(buf, "{a}");
+            }
+            None => buf.push('.'),
+        }
+    }
+    Ok(())
+}
+
 fn format_value_error(key: &str, error: std::io::Error) -> datafusion::arrow::error::ArrowError {
     datafusion::arrow::error::ArrowError::InvalidArgumentError(format!(
         "Error reading FORMAT field '{key}': {error}"
@@ -1892,25 +1932,8 @@ impl MultiSampleFormatBuilder {
                 let parsed_value = if key == "GT" {
                     match value {
                         Some(SV::Genotype(gt)) => {
-                            self.gt_buf.clear();
-                            let mut first = true;
-                            for result in gt.iter() {
-                                let (allele, phasing) =
-                                    result.map_err(|e| format_value_error(key, e))?;
-                                if !first {
-                                    match phasing {
-                                        Phasing::Phased => self.gt_buf.push('|'),
-                                        Phasing::Unphased => self.gt_buf.push('/'),
-                                    }
-                                }
-                                first = false;
-                                match allele {
-                                    Some(a) => {
-                                        let _ = write!(self.gt_buf, "{a}");
-                                    }
-                                    None => self.gt_buf.push('.'),
-                                }
-                            }
+                            write_genotype(&mut self.gt_buf, gt.as_ref())
+                                .map_err(|e| format_value_error(key, e))?;
                             Some(ParsedFormatValue::String(self.gt_buf.clone()))
                         }
                         _ => None,
@@ -2529,24 +2552,8 @@ fn load_formats_single_pass(
                 match value {
                     Some(SV::Genotype(gt)) => {
                         let mut gt_str = String::new();
-                        let mut first = true;
-                        for result in gt.iter() {
-                            let (allele, phasing) =
-                                result.map_err(|e| format_value_error(key, e))?;
-                            if !first {
-                                match phasing {
-                                    Phasing::Phased => gt_str.push('|'),
-                                    Phasing::Unphased => gt_str.push('/'),
-                                }
-                            }
-                            first = false;
-                            match allele {
-                                Some(a) => {
-                                    let _ = write!(gt_str, "{a}");
-                                }
-                                None => gt_str.push('.'),
-                            }
-                        }
+                        write_genotype(&mut gt_str, gt.as_ref())
+                            .map_err(|e| format_value_error(key, e))?;
                         builder.append_string(&gt_str)?;
                     }
                     _ => builder.append_null()?,
