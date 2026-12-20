@@ -1,6 +1,6 @@
 [package]
 name = "datafusion-bio-format-foldcomp"
-version = "0.6.2"
+version = "0.6.3"
 description = "Protein foldcomp atom and residue table providers for DataFusion"
 license = "Apache-2.0 AND MIT"
 authors.workspace = true
@@ -12,7 +12,7 @@ edition.workspace = true
 datafusion.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-datafusion-bio-format-core = { path = "../bio-format-core", version = "1.17.2" }
+datafusion-bio-format-core = { path = "../bio-format-core", version = "1.17.3" }
 
 [dev-dependencies]
 tokio.workspace = true
@@ -21,7 +21,7 @@ serde_json.workspace = true
 
 [dependencies.datafusion-bio-format-structure]
 path = "../bio-format-structure"
-version = "0.6.2"
+version = "0.6.3"
 default-features = false
 
 [features]

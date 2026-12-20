@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-benchmarks-common"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-benchmarks-runner"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "anyhow",
  "datafusion",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-bam"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-bbi"
-version = "1.15.2"
+version = "1.15.3"
 dependencies = [
  "async-trait",
  "bigtools",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-bed"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-bgen"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-cooler"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -1439,7 +1439,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-core"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "bytes",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-cram"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-ensembl-cache"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-fasta"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-fastq"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-foldcomp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "async-trait",
  "datafusion",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-genbank"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-gff"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-gtf"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-msa"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-pairs"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
@@ -1683,7 +1683,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-pgen"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-structure"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1719,7 +1719,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-bio-format-vcf"
-version = "1.17.2"
+version = "1.17.3"
 dependencies = [
  "async-compression",
  "async-stream",
