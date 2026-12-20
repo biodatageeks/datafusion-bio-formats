@@ -34,7 +34,6 @@ The benchmark framework has been implemented as a **minimal viable product** tha
 
 5. **GitHub Actions Workflow** (`.github/workflows/benchmark.yml`)
    - Manual trigger with configurable options
-   - Automatic execution on release tags
    - Matrix strategy for Linux and macOS
    - GitHub Pages publishing
 

@@ -167,7 +167,6 @@ The benchmark system uses **two separate workflows** following polars-bio's arch
 
 **Triggers**:
 - Manual: Actions → Benchmark → Run workflow
-- Automatic: On release tags (e.g., `v0.1.2`)
 
 **What it does**:
 1. Runs benchmarks for baseline (latest tag) and target (PR/branch)

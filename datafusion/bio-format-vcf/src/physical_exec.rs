@@ -757,6 +757,46 @@ fn format_value_error(key: &str, error: std::io::Error) -> datafusion::arrow::er
     ))
 }
 
+/// noodles parses a scalar INFO value inside `info.iter`, and its error carries
+/// no key. Only after such an error, look up each key that has a column: the
+/// first one that fails is reported with its key. If none fails, the bad value
+/// belongs to a key without a column, and is skipped like any unread value.
+fn info_iter_error(
+    info: &dyn noodles_vcf::variant::record::Info,
+    header: &Header,
+    info_name_to_index: &HashMap<String, usize>,
+) -> Option<datafusion::arrow::error::ArrowError> {
+    info_name_to_index
+        .keys()
+        .find_map(|key| match info.get(header, key) {
+            Some(Err(e)) if !is_missing_info_value_error(&e) => {
+                Some(datafusion::arrow::error::ArrowError::InvalidArgumentError(
+                    format!("Error reading INFO field '{key}': {e}"),
+                ))
+            }
+            _ => None,
+        })
+}
+
+/// As with INFO, noodles parses a scalar FORMAT value inside `sample.iter`
+/// without naming its key. The key at the same position of the FORMAT column
+/// is the one that failed; a key without a column is skipped.
+fn format_iter_error(
+    samples: &dyn Samples,
+    header: &Header,
+    position: usize,
+    error: std::io::Error,
+    field_to_index: &HashMap<String, usize>,
+) -> Option<datafusion::arrow::error::ArrowError> {
+    match samples.column_names(header).nth(position) {
+        Some(Ok(key)) if !field_to_index.contains_key(key) => None,
+        Some(Ok(key)) => Some(format_value_error(key, error)),
+        _ => Some(datafusion::arrow::error::ArrowError::InvalidArgumentError(
+            format!("Error reading FORMAT field: {error}"),
+        )),
+    }
+}
+
 fn validate_scalar_format_value_count(
     key: &str,
     data_type: &DataType,
@@ -804,11 +844,10 @@ pub(crate) fn load_infos_single_pass(
         let (key, value) = match result {
             Ok(parsed) => parsed,
             Err(e) if is_missing_info_value_error(&e) => continue,
-            Err(e) => {
-                return Err(datafusion::arrow::error::ArrowError::InvalidArgumentError(
-                    format!("Error reading INFO field: {e}"),
-                ));
-            }
+            Err(_) => match info_iter_error(&info, header, info_name_to_index) {
+                Some(error) => return Err(error),
+                None => continue,
+            },
         };
 
         if let Some(&idx) = info_name_to_index.get(key) {
@@ -908,10 +947,29 @@ fn get_variant_end(record: &dyn Record, header: &Header) -> u32 {
             .map(|c| c.unwrap())
             .all(|c| c.eq("A") || c.eq("C") || c.eq("G") || c.eq("T"))
     {
-        record.variant_start().unwrap().unwrap().get() as u32
+        match record.variant_start() {
+            Some(start) => start.unwrap().get() as u32,
+            // POS 0 (telomere): noodles uses a virtual start of 1, as in `variant_end`.
+            None => 1,
+        }
     } else {
         record.variant_end(header).unwrap().get() as u32
     }
+}
+
+/// Returns the 1-based POS of a record. POS 0 (a telomere) has no variant start
+/// in noodles; like a BCF record without a position, it is refused with an error.
+fn variant_start_1based(record: &noodles_vcf::Record) -> Result<u32, DataFusionError> {
+    record
+        .variant_start()
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "Missing variant start: VCF record on {} has POS 0, which is not supported",
+                record.reference_sequence_name()
+            ))
+        })?
+        .map(|pos| pos.get() as u32)
+        .map_err(|e| DataFusionError::Execution(format!("VCF position error: {e}")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1007,7 +1065,7 @@ async fn get_local_vcf(
             let record = result?;
 
             let start_val = if needs_start {
-                let start_pos_1based = record.variant_start().unwrap()?.get() as u32;
+                let start_pos_1based = variant_start_1based(&record)?;
                 Some(if coordinate_system_zero_based {
                     start_pos_1based - 1
                 } else {
@@ -1246,15 +1304,7 @@ async fn get_local_vcf_sync(
                 Ok(0) => break, // EOF
                 Ok(_) => {
                     let start_val = if needs_start {
-                        let start_pos_1based = record
-                            .variant_start()
-                            .ok_or_else(|| {
-                                DataFusionError::Execution("Missing variant start".to_string())
-                            })?
-                            .map_err(|e| {
-                                DataFusionError::Execution(format!("VCF position error: {e}"))
-                            })?
-                            .get() as u32;
+                        let start_pos_1based = variant_start_1based(&record)?;
                         Some(if coordinate_system_zero_based {
                             start_pos_1based - 1
                         } else {
@@ -1546,7 +1596,7 @@ async fn get_remote_vcf_stream(
             let record = result?;
 
             let start_val = if needs_start {
-                let start_pos_1based = record.variant_start().unwrap()?.get() as u32;
+                let start_pos_1based = variant_start_1based(&record)?;
                 Some(if coordinate_system_zero_based {
                     start_pos_1based - 1
                 } else {
@@ -1919,12 +1969,20 @@ impl MultiSampleFormatBuilder {
                 continue;
             };
 
-            for result in sample.iter(header) {
-                let (key, value) = result.map_err(|e| {
-                    datafusion::arrow::error::ArrowError::InvalidArgumentError(format!(
-                        "Error reading FORMAT field: {e}"
-                    ))
-                })?;
+            for (position, result) in sample.iter(header).enumerate() {
+                let (key, value) = match result {
+                    Ok(parsed) => parsed,
+                    Err(e) => match format_iter_error(
+                        &*samples,
+                        header,
+                        position,
+                        e,
+                        &self.field_to_index,
+                    ) {
+                        Some(error) => return Err(error),
+                        None => continue,
+                    },
+                };
                 let Some(&idx) = self.field_to_index.get(key) else {
                     continue;
                 };
@@ -2530,12 +2588,16 @@ fn load_formats_single_pass(
         // Reset populated tracking for this sample
         format_populated.fill(false);
 
-        for result in sample.iter(header) {
-            let (key, value) = result.map_err(|e| {
-                datafusion::arrow::error::ArrowError::InvalidArgumentError(format!(
-                    "Error reading FORMAT field: {e}"
-                ))
-            })?;
+        for (position, result) in sample.iter(header).enumerate() {
+            let (key, value) = match result {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    match format_iter_error(&*samples, header, position, e, format_field_to_index) {
+                        Some(error) => return Err(error),
+                        None => continue,
+                    }
+                }
+            };
 
             let local_idx = match format_field_to_index.get(key) {
                 Some(&idx) => idx,
@@ -3106,15 +3168,7 @@ async fn get_indexed_vcf_stream(
                     region_start_1based.is_some() || region_end_1based.is_some();
                 let needs_start = needs_start_for_filters || needs_start_for_region;
                 let (start_pos, start_val) = if needs_start {
-                    let start_pos = record
-                        .variant_start()
-                        .ok_or_else(|| {
-                            DataFusionError::Execution("Missing variant start".to_string())
-                        })?
-                        .map_err(|e| {
-                            DataFusionError::Execution(format!("VCF position error: {e}"))
-                        })?
-                        .get() as u32;
+                    let start_pos = variant_start_1based(&record)?;
                     let start_val = if coordinate_system_zero_based {
                         start_pos - 1
                     } else {

@@ -135,11 +135,7 @@ async fn bcf_gt_keeps_explicit_leading_phasing() -> Result<(), Box<dyn std::erro
     )
     .await?;
     assert_eq!(got, EXPECTED);
-    Ok(())
-}
 
-#[tokio::test]
-async fn bcf_before_4_4_ignores_first_allele_phase_bit() -> Result<(), Box<dyn std::error::Error>> {
     // Written by bcftools 1.21 from a VCFv4.2 file. htslib sets the first
     // allele's phase bit to 0 (`0|1` is `0x02,0x05`), and before VCF 4.4 that
     // bit carries no meaning, so it must not show up as a leading `/`.
