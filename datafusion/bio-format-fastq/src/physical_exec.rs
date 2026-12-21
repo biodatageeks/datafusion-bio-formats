@@ -14,14 +14,18 @@ use datafusion_bio_format_core::object_storage::{
     ObjectStorageOptions, StorageType, get_storage_type,
 };
 
+use crate::bgzf_split::{
+    BgzfSplit, blocks_from_gzi, open_bgzf_split, open_plain_split, plan_bgzf_splits,
+    scan_bgzf_blocks,
+};
 use datafusion_bio_format_core::sync_stream::sync_batch_stream;
 use futures_util::{StreamExt, TryStreamExt};
 use log::{debug, info};
-use noodles_bgzf::{gzi, io::IndexedReader};
+use noodles_bgzf::gzi;
 use noodles_fastq as fastq;
 
 use std::fmt::{Debug, Formatter};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read};
 use std::sync::Arc;
 
 /// Strategy for partitioning a FASTQ file across multiple execution partitions.
@@ -29,8 +33,10 @@ use std::sync::Arc;
 /// The strategy is automatically selected in [`FastqTableProvider::scan()`] based on
 /// file type, compression format, and available index files:
 ///
-/// - **Local BGZF with GZI index** → [`Bgzf`](Self::Bgzf) (N partitions via block ranges)
-/// - **Local BGZF without GZI index** → [`LocalSequential`](Self::LocalSequential)
+/// - **Local BGZF** → [`Bgzf`](Self::Bgzf) (N partitions via BGZF block ranges balanced by
+///   compressed bytes; block starts come from the `.gzi` index when present, otherwise from a
+///   scan of the BGZF block headers), or [`LocalSequential`](Self::LocalSequential) for one
+///   partition
 /// - **Local uncompressed** → [`ByteRange`](Self::ByteRange) (N partitions via byte offsets),
 ///   or [`LocalSequential`](Self::LocalSequential) for one partition
 /// - **Local GZIP** → [`LocalSequential`](Self::LocalSequential) (cannot seek into a gzip stream)
@@ -39,25 +45,23 @@ use std::sync::Arc;
 /// N is determined by `SessionConfig::target_partitions()`, capped by block count or file size.
 #[derive(Debug, Clone)]
 pub(crate) enum FastqPartitionStrategy {
-    /// BGZF-compressed file with GZI index — each partition reads a range of BGZF blocks.
+    /// BGZF-compressed file — each partition owns a contiguous range of BGZF blocks.
     ///
-    /// Selected when a local `.bgz`/`.bgzf` file has a companion `.gzi` index.
-    /// Partition boundaries are computed from the GZI block offsets.
-    Bgzf {
-        partitions: Vec<(u64, u64)>,
-        index: gzi::Index,
-    },
+    /// Splits are balanced by compressed bytes. A record belongs to the split holding the
+    /// block where its `@` header starts; see [`crate::bgzf_split`] for the ownership and
+    /// resynchronization rules.
+    Bgzf { splits: Vec<BgzfSplit> },
     /// Uncompressed file — each partition reads a byte range.
     ///
     /// Selected when a local file has no compression (detected via magic bytes).
-    /// The file is divided into equal-sized byte ranges, and each partition
-    /// synchronizes to the next FASTQ record boundary before reading.
+    /// The file is divided into equal-sized byte ranges; a record belongs to the range
+    /// holding its `@` header byte, and each partition resynchronizes to its first record.
     ByteRange { partitions: Vec<(u64, u64)> },
     /// Single-partition read of a local file, decoded synchronously by the same
     /// batch loop as the parallel strategies.
     ///
-    /// Used for GZIP (no random access), BGZF without a GZI index, and
-    /// uncompressed files read as one partition. Avoids the per-record async
+    /// Used for GZIP (no random access), and BGZF or uncompressed files read as one
+    /// partition. Avoids the per-record async
     /// stream of [`Sequential`](Self::Sequential), which made a local gzip scan
     /// about 2x slower than a one-partition BGZF scan.
     LocalSequential(DetectedCompression),
@@ -107,19 +111,29 @@ pub(crate) fn detect_local_strategy(
 
     match compression {
         DetectedCompression::Bgzf => {
-            // Try to read GZI index
+            let sequential = FastqPartitionStrategy::LocalSequential(DetectedCompression::Bgzf);
+            if target_partitions <= 1 {
+                return Ok(sequential);
+            }
+            // Block starts from the GZI index when present (no scan), otherwise from the
+            // BGZF block headers. A file that is not a clean BGZF block chain is read
+            // sequentially.
             let gzi_path = format!("{file_path}.gzi");
-            match gzi::fs::read(&gzi_path) {
-                Ok(index) => {
-                    let partitions = get_bgzf_partition_bounds(&index, target_partitions);
-                    Ok(FastqPartitionStrategy::Bgzf { partitions, index })
+            let blocks = match gzi::fs::read(&gzi_path) {
+                Ok(index) => Some(blocks_from_gzi(file_path, &index)?),
+                Err(_) => scan_bgzf_blocks(file_path)?,
+            };
+            match blocks {
+                Some((blocks, eof)) if blocks.len() > 1 => {
+                    let splits = plan_bgzf_splits(&blocks, eof, target_partitions);
+                    debug!(
+                        "FASTQ BGZF: {} blocks, {} splits (target {target_partitions})",
+                        blocks.len(),
+                        splits.len()
+                    );
+                    Ok(FastqPartitionStrategy::Bgzf { splits })
                 }
-                Err(_) => {
-                    // No GZI index: one partition, decoded sequentially.
-                    Ok(FastqPartitionStrategy::LocalSequential(
-                        DetectedCompression::Bgzf,
-                    ))
-                }
+                _ => Ok(sequential),
             }
         }
         DetectedCompression::Gzip => Ok(FastqPartitionStrategy::LocalSequential(
@@ -146,116 +160,6 @@ pub(crate) fn detect_local_strategy(
                 partitions.push((start, end));
             }
             Ok(FastqPartitionStrategy::ByteRange { partitions })
-        }
-    }
-}
-
-fn get_bgzf_partition_bounds(index: &gzi::Index, thread_num: usize) -> Vec<(u64, u64)> {
-    let mut block_offsets: Vec<(u64, u64)> = index.as_ref().iter().map(|(c, u)| (*c, *u)).collect();
-    block_offsets.insert(0, (0, 0));
-
-    let num_blocks = block_offsets.len();
-    let num_partitions = thread_num.min(num_blocks);
-
-    if num_partitions == 0 {
-        return vec![(0, u64::MAX)];
-    }
-
-    let mut ranges = Vec::with_capacity(num_partitions);
-    let mut current_block_idx = 0;
-
-    for i in 0..num_partitions {
-        if current_block_idx >= num_blocks {
-            break;
-        }
-
-        let (_, start_uncomp) = block_offsets[current_block_idx];
-
-        let remainder = num_blocks % num_partitions;
-        let blocks_in_partition = num_blocks / num_partitions + if i < remainder { 1 } else { 0 };
-        let next_partition_start_block_idx = current_block_idx + blocks_in_partition;
-
-        let end_comp = if next_partition_start_block_idx >= num_blocks {
-            u64::MAX
-        } else {
-            block_offsets[next_partition_start_block_idx].0
-        };
-
-        ranges.push((start_uncomp, end_comp));
-        current_block_idx = next_partition_start_block_idx;
-    }
-    ranges
-}
-
-fn find_line_end(buf: &[u8], start: usize) -> Option<usize> {
-    buf[start..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map(|pos| start + pos)
-}
-
-fn synchronize_bgzf_reader<R: BufRead>(
-    reader: &mut IndexedReader<R>,
-    end_comp: u64,
-) -> io::Result<()> {
-    loop {
-        if reader.virtual_position().compressed() >= end_comp {
-            return Ok(());
-        }
-
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            return Ok(());
-        }
-
-        if let Some(at_pos) = buf.iter().position(|&b| b == b'@') {
-            if let Some(l1_end) = find_line_end(buf, at_pos)
-                && let Some(l2_end) = find_line_end(buf, l1_end + 1)
-                && let Some(l3_start) = l2_end.checked_add(1)
-                && buf.get(l3_start) == Some(&b'+')
-            {
-                reader.consume(at_pos);
-                return Ok(());
-            }
-            if let Some(end_of_at_line) = find_line_end(buf, at_pos) {
-                reader.consume(end_of_at_line + 1);
-            } else {
-                let len = buf.len();
-                reader.consume(len);
-            }
-        } else {
-            let len = buf.len();
-            reader.consume(len);
-        }
-    }
-}
-
-/// Synchronize a plain (uncompressed) BufRead reader to a FASTQ record boundary.
-fn synchronize_plain_reader<R: BufRead>(reader: &mut R) -> io::Result<()> {
-    loop {
-        let buf = reader.fill_buf()?;
-        if buf.is_empty() {
-            return Ok(());
-        }
-
-        if let Some(at_pos) = buf.iter().position(|&b| b == b'@') {
-            if let Some(l1_end) = find_line_end(buf, at_pos)
-                && let Some(l2_end) = find_line_end(buf, l1_end + 1)
-                && let Some(l3_start) = l2_end.checked_add(1)
-                && buf.get(l3_start) == Some(&b'+')
-            {
-                reader.consume(at_pos);
-                return Ok(());
-            }
-            if let Some(end_of_at_line) = find_line_end(buf, at_pos) {
-                reader.consume(end_of_at_line + 1);
-            } else {
-                let len = buf.len();
-                reader.consume(len);
-            }
-        } else {
-            let len = buf.len();
-            reader.consume(len);
         }
     }
 }
@@ -360,21 +264,14 @@ impl ExecutionPlan for FastqExec {
         let schema = self.schema.clone();
 
         match &self.strategy {
-            FastqPartitionStrategy::Bgzf {
-                partitions, index, ..
-            } => {
-                let (start_uncomp, end_comp) = partitions[partition];
-                execute_bgzf_partition(
-                    self.file_path.clone(),
-                    schema,
-                    self.projection.clone(),
-                    index.clone(),
-                    start_uncomp,
-                    end_comp,
-                    self.limit,
-                    batch_size,
-                )
-            }
+            FastqPartitionStrategy::Bgzf { splits } => execute_bgzf_partition(
+                self.file_path.clone(),
+                schema,
+                self.projection.clone(),
+                splits[partition],
+                self.limit,
+                batch_size,
+            ),
             FastqPartitionStrategy::ByteRange { partitions } => {
                 let (start_byte, end_byte) = partitions[partition];
                 execute_byte_range_partition(
@@ -414,8 +311,12 @@ impl ExecutionPlan for FastqExec {
 /// FASTQ reader. All work is synchronous; the closure is driven by
 /// [`sync_batch_stream`], so it runs on the consuming tokio worker — one OS
 /// thread per partition, no reader thread, no channel (issue #212).
+///
+/// `first` is a record already consumed while resynchronizing a split; it is emitted
+/// before anything read from `fastq_reader`.
 fn batch_producer<R: BufRead + Send + 'static>(
     mut fastq_reader: fastq::io::Reader<R>,
+    mut first: Option<fastq::Record>,
     mut is_past_end: impl FnMut(&mut fastq::io::Reader<R>) -> bool + Send + 'static,
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
@@ -437,11 +338,22 @@ fn batch_producer<R: BufRead + Send + 'static>(
 
         let mut count = 0usize;
         while count < batch_size {
-            if limit.is_some_and(|l| total >= l) || is_past_end(&mut fastq_reader) {
+            if limit.is_some_and(|l| total >= l) {
                 done = true;
                 break;
             }
-            match fastq_reader.read_record(&mut record) {
+            let read = match first.take() {
+                Some(pending) => {
+                    record = pending;
+                    Ok(1)
+                }
+                None if is_past_end(&mut fastq_reader) => {
+                    done = true;
+                    break;
+                }
+                None => fastq_reader.read_record(&mut record),
+            };
+            match read {
                 Ok(0) => {
                     done = true;
                     break;
@@ -488,37 +400,31 @@ fn batch_producer<R: BufRead + Send + 'static>(
     }
 }
 
-/// Execute a BGZF partition by decoding inline on the consuming tokio worker:
+/// Execute a BGZF split by decoding inline on the consuming tokio worker:
 /// one OS thread per partition, no reader thread, no channel (issue #212).
-#[allow(clippy::too_many_arguments)]
 fn execute_bgzf_partition(
     path: String,
     schema: SchemaRef,
     projection: Option<Vec<usize>>,
-    index: gzi::Index,
-    start_uncomp: u64,
-    end_comp: u64,
+    split: BgzfSplit,
     limit: Option<usize>,
     batch_size: usize,
 ) -> datafusion::common::Result<SendableRecordBatchStream> {
     let file = std::fs::File::open(&path)
         .map_err(|e| DataFusionError::Execution(format!("open {path}: {e}")))?;
-    let mut reader = IndexedReader::new(BufReader::new(file), index);
-    reader
-        .seek(SeekFrom::Start(start_uncomp))
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    if start_uncomp > 0 {
-        synchronize_bgzf_reader(&mut reader, end_comp)
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    }
+    let (reader, first, owns_nothing) =
+        open_bgzf_split(BufReader::with_capacity(LOCAL_BUFFER_SIZE, file), split)
+            .map_err(|e| DataFusionError::Execution(format!("BGZF split of {path}: {e}")))?;
 
+    let end = split.end;
     let fastq_reader = fastq::io::Reader::new(reader);
-    let is_past_end = move |r: &mut fastq::io::Reader<IndexedReader<BufReader<std::fs::File>>>| {
-        r.get_ref().virtual_position().compressed() >= end_comp
-    };
+    let is_past_end = move |r: &mut fastq::io::Reader<
+        noodles_bgzf::io::Reader<BufReader<std::fs::File>>,
+    >| { owns_nothing || r.get_ref().virtual_position().compressed() >= end };
 
     let producer = batch_producer(
         fastq_reader,
+        first,
         is_past_end,
         schema.clone(),
         projection,
@@ -559,6 +465,7 @@ fn execute_local_sequential(
     };
     let producer = batch_producer(
         fastq::io::Reader::new(reader),
+        None,
         |_| false,
         schema.clone(),
         projection,
@@ -581,25 +488,21 @@ fn execute_byte_range_partition(
 ) -> datafusion::common::Result<SendableRecordBatchStream> {
     let file = std::fs::File::open(&path)
         .map_err(|e| DataFusionError::Execution(format!("open {path}: {e}")))?;
-    let mut reader = BufReader::new(file);
-    reader
-        .seek(SeekFrom::Start(start_byte))
-        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    if start_byte > 0 {
-        synchronize_plain_reader(&mut reader)
-            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-    }
+    let (reader, first, owns_nothing) = open_plain_split(
+        BufReader::with_capacity(LOCAL_BUFFER_SIZE, file),
+        start_byte,
+        end_byte,
+    )
+    .map_err(|e| DataFusionError::Execution(format!("byte range of {path}: {e}")))?;
 
     let fastq_reader = fastq::io::Reader::new(reader);
-    let is_past_end = move |r: &mut fastq::io::Reader<BufReader<std::fs::File>>| {
-        r.get_mut()
-            .stream_position()
-            .map(|pos| pos >= end_byte)
-            .unwrap_or(true)
-    };
+    let is_past_end = move |r: &mut fastq::io::Reader<
+        crate::bgzf_split::CountingReader<BufReader<std::fs::File>>,
+    >| { owns_nothing || r.get_ref().position() >= end_byte };
 
     let producer = batch_producer(
         fastq_reader,
+        first,
         is_past_end,
         schema.clone(),
         projection,

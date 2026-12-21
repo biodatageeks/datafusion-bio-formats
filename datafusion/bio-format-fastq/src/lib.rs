@@ -48,6 +48,7 @@
 
 #![warn(missing_docs)]
 
+pub(crate) mod bgzf_split;
 pub(crate) mod physical_exec;
 /// Serializer for converting Arrow RecordBatches to FASTQ records
 pub mod serializer;

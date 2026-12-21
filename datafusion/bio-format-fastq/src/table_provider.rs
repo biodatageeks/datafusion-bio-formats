@@ -37,7 +37,8 @@ fn determine_schema() -> datafusion::common::Result<SchemaRef> {
 /// It supports local files and cloud storage (S3, GCS, Azure) via object storage options.
 ///
 /// For local files, the provider automatically detects the best read strategy:
-/// - BGZF-compressed files with a GZI index are read in parallel partitions
+/// - BGZF-compressed files are read in parallel partitions split on BGZF block
+///   boundaries (block starts from the `.gzi` index if present, else a header scan)
 /// - Uncompressed files are split into byte-range partitions for parallel reads
 /// - GZIP-compressed files are read sequentially (single partition)
 ///
@@ -125,7 +126,7 @@ impl TableProvider for FastqTableProvider {
         let schema = project_schema(&self.schema, projection);
 
         let num_partitions = match &strategy {
-            FastqPartitionStrategy::Bgzf { partitions, .. } => partitions.len(),
+            FastqPartitionStrategy::Bgzf { splits } => splits.len(),
             FastqPartitionStrategy::ByteRange { partitions } => partitions.len(),
             FastqPartitionStrategy::LocalSequential(_) | FastqPartitionStrategy::Sequential => 1,
         };
