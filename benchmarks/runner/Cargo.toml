@@ -17,7 +17,7 @@ path = "src/main.rs"
 datafusion-bio-benchmarks-common = { path = "../common" }
 
 # DataFusion and format table providers
-datafusion = { workspace = true }
+datafusion = { workspace = true, features = ["sql"] }
 datafusion-bio-format-core = { path = "../../datafusion/bio-format-core" }
 datafusion-bio-format-gff = { path = "../../datafusion/bio-format-gff" }
 datafusion-bio-format-vcf = { path = "../../datafusion/bio-format-vcf" }

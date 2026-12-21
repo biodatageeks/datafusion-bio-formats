@@ -10,7 +10,7 @@ edition.workspace = true
 readme = "README.md"
 
 [dependencies]
-datafusion.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
 async-trait.workspace = true
 datafusion-bio-format-core = { path = "../bio-format-core" }
 bigtools = { git = "https://github.com/biodatageeks/bigtools.git", rev = "0d7a5728eb39ee97fddef59cd3da469186bec90d", default-features = false, features = ["read"] }

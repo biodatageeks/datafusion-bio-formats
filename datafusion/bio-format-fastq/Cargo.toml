@@ -30,6 +30,8 @@ tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 
 
 [dev-dependencies]
+# Tests and examples use SessionContext::sql.
+datafusion = { workspace = true, features = ["sql"] }
 tempfile = "3.0"
 
 [[example]]

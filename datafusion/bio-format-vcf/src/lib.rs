@@ -92,6 +92,7 @@ pub mod udfs;
 ///
 /// Auto-registers a `{table}_long` view that unnests columnar genotypes
 /// into one row per variant×sample with a `sample_id` column.
+#[cfg(feature = "sql")]
 pub mod views;
 mod write_exec;
 /// Writer for VCF files with compression support.
@@ -100,6 +101,7 @@ pub mod writer;
 pub mod zarr;
 
 pub use udfs::register_vcf_udfs;
+#[cfg(feature = "sql")]
 pub use views::{auto_register_vcf_long_view, register_vcf_long_view};
 pub use write_exec::VcfWriteExec;
 pub use writer::{VcfCompressionType, VcfLocalWriter};

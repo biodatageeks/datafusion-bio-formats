@@ -9,6 +9,12 @@ homepage.workspace = true
 edition.workspace = true
 readme = "README.md"
 
+[features]
+# SessionContext::sql-based helpers (long genotype view). Off for engines that build
+# DataFusion without its SQL frontend (e.g. LakeSail Sail).
+default = ["sql"]
+sql = ["datafusion/sql"]
+
 [dependencies]
 zarrs = { version = "0.23.10", default-features = true }
 datafusion.workspace = true
@@ -39,6 +45,8 @@ smallvec = "1"
 percent-encoding = "2.3"
 
 [dev-dependencies]
+# Tests and examples use SessionContext::sql.
+datafusion = { workspace = true, features = ["sql"] }
 tempfile = "3.0"
 
 
@@ -50,3 +58,25 @@ path = "./examples/datafusion_integration.rs"
 [[example]]
 name = "vcf_multisample_bench"
 path = "../../benchmarks/vcf/vcf_multisample_bench.rs"
+
+# Helper binaries use SessionContext::sql.
+
+[[bin]]
+name = "baseline_vcf_benchmark"
+path = "src/bin/baseline_vcf_benchmark.rs"
+required-features = ["sql"]
+
+[[bin]]
+name = "test_gnomad_query"
+path = "src/bin/test_gnomad_query.rs"
+required-features = ["sql"]
+
+[[bin]]
+name = "test_vcf_parallel"
+path = "src/bin/test_vcf_parallel.rs"
+required-features = ["sql"]
+
+[[bin]]
+name = "vcf_full_format_test"
+path = "src/bin/vcf_full_format_test.rs"
+required-features = ["sql"]

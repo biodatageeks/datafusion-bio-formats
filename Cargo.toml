@@ -24,7 +24,7 @@ edition = "2024"
 
 
 [workspace.dependencies]
-datafusion = { version = "=55.2.0", default-features = false, features = ["nested_expressions", "crypto_expressions", "datetime_expressions", "encoding_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "parquet", "recursive_protection", "sql"] }
+datafusion = { version = "=55.2.0", default-features = false, features = ["nested_expressions", "crypto_expressions", "datetime_expressions", "encoding_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "parquet", "recursive_protection"] }
 datafusion-execution = "=55.2.0"
 async-trait = "0.1.85"
 opendal = { version = "0.59.5", features = ["services-gcs", "services-s3", "blocking", "services-azblob", "services-http"] }

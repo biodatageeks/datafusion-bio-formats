@@ -10,7 +10,7 @@ edition.workspace = true
 readme = "README.md"
 
 [dependencies]
-datafusion.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
 opendal.workspace = true
 tokio-util.workspace = true
 noodles-bgzf.workspace = true

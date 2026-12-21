@@ -9,7 +9,7 @@ homepage.workspace = true
 edition.workspace = true
 
 [dependencies]
-datafusion.workspace = true
+datafusion = { workspace = true, features = ["sql"] }
 async-trait.workspace = true
 async-stream.workspace = true
 futures.workspace = true
