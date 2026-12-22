@@ -82,7 +82,7 @@ impl DisplayAs for BamExec {
         let pushdown = datafusion_bio_format_core::partition_balancer::describe_indexed_scan(
             self.index_path
                 .as_deref()
-                .map(|p| p.rsplit('.').next().unwrap_or("index")),
+                .map(datafusion_bio_format_core::partition_balancer::index_kind_label),
             self.partition_assignments.as_deref(),
             &self.residual_filters,
         );
@@ -1304,7 +1304,13 @@ async fn get_indexed_stream(
                 let region_start_1based = region.start.map(|s| s as u32);
                 let region_end_1based = region.end.map(|e| e as u32);
 
-                let noodles_region = build_noodles_region(region)?;
+                // Clamp the index query to the index's addressable range; the bounds above stay
+                // the region's own, so each record is still kept by exactly one sub-region.
+                let Some(query_region) = region.clamp_to_index(indexed_reader.max_position())
+                else {
+                    continue;
+                };
+                let noodles_region = build_noodles_region(&query_region)?;
                 let records = indexed_reader.query(&noodles_region).map_err(|e| {
                     DataFusionError::Execution(format!("BAM region query failed: {e}"))
                 })?;

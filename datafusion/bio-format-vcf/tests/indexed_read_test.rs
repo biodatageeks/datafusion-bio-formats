@@ -456,3 +456,43 @@ async fn test_vcf_bounded_region_explain_and_count() -> datafusion::error::Resul
     assert_eq!(count_value(&ctx, sql).await, 1001);
     Ok(())
 }
+
+/// Test: a bound beyond the index's addressable range (TBI: 2^29 - 1) is clamped for the index
+/// query only. `start <= 600000000` on chromosome 21 must count the whole contig at every target
+/// partition count, and a split bounded region must keep its exact count.
+#[tokio::test]
+async fn test_vcf_bound_beyond_index_range_is_clamped() -> datafusion::error::Result<()> {
+    for target in [1usize, 4, 8] {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target));
+        let provider = VcfTableProvider::new(
+            "tests/multi_chrom_large.vcf.gz".to_string(),
+            Some(Vec::new()),
+            None,
+            None,
+            false,
+        )?;
+        ctx.register_table("vcf", Arc::new(provider))?;
+        let whole = count_value(&ctx, "SELECT count(*) FROM vcf WHERE chrom = '21'").await;
+        assert!(whole > 0);
+        for predicate in [
+            "start <= 600000000",
+            "start BETWEEN 1 AND 600000000",
+            "start >= 1 AND start <= 4000000000",
+        ] {
+            let sql = format!("SELECT count(*) FROM vcf WHERE chrom = '21' AND {predicate}");
+            assert_eq!(
+                count_value(&ctx, &sql).await,
+                whole,
+                "`{predicate}` at target={target}"
+            );
+        }
+        let beyond = "SELECT count(*) FROM vcf WHERE chrom = '21' AND start >= 600000000";
+        assert_eq!(
+            count_value(&ctx, beyond).await,
+            0,
+            "beyond the index range at target={target}"
+        );
+    }
+    Ok(())
+}

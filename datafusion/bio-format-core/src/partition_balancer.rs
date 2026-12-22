@@ -404,12 +404,34 @@ pub fn balance_partitions(
 /// Maximum number of contigs listed by [`describe_indexed_scan`] before truncation.
 const DESCRIBE_MAX_CONTIGS: usize = 4;
 
+/// Index kind shown in `EXPLAIN`, taken from the extension of the index *path* only.
+///
+/// A location may be a URL whose query string or fragment carries signed credentials
+/// (for example `X-Amz-Credential` / `X-Amz-Signature`), so both are dropped first, and an
+/// unknown extension is reported as `"index"`: `EXPLAIN` never echoes the raw location.
+pub fn index_kind_label(location: &str) -> &'static str {
+    let path = location.split(['?', '#']).next().unwrap_or_default();
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or_default();
+    match ext.to_ascii_lowercase().as_str() {
+        "tbi" => "tbi",
+        "csi" => "csi",
+        "bai" => "bai",
+        "crai" => "crai",
+        _ => "index",
+    }
+}
+
 /// Human-readable summary of an indexed scan for `EXPLAIN` output of the format execs:
 /// ` index=<kind> regions=[chr:start-end, ...] partitions=N filters=[...]`.
 ///
 /// Sub-regions produced by [`balance_partitions`] are merged back per contig (min start,
 /// max end; `-` = open bound), so a pushed-down region filter is visible in the plan.
 /// Returns `""` for an unindexed scan without residual filters.
+///
+/// Open bounds are shown as `-`: `chr1:1000000-` for a start-only region, `chr1:-` for a
+/// whole contig. A non-empty result starts with `, ` so callers can append it directly to
+/// the node description; an unindexed scan without residual filters yields `""`.
 pub fn describe_indexed_scan(
     index_kind: Option<&str>,
     assignments: Option<&[PartitionAssignment]>,
@@ -710,7 +732,8 @@ mod tests {
                 assert_eq!(region.chrom, "chr1");
                 assert!(region.start.is_some(), "Sub-regions should have start");
             }
-            // Intermediate sub-regions should have end; last sub-region has end=None
+            // Whole-contig input: intermediate sub-regions have an end and the last one keeps
+            // end=None (a bounded input region keeps its explicit end instead)
             for region in &all_regions[..all_regions.len() - 1] {
                 assert!(
                     region.end.is_some(),
@@ -1369,5 +1392,20 @@ mod restrict_to_query_bounds_tests {
         assert!(nothing.len() == 1 && nothing[0].regions.is_empty());
         // An unbounded query changes nothing.
         assert_eq!(bounds(region(None, None)).len(), 3);
+    }
+
+    #[test]
+    fn index_kind_label_never_echoes_url_query_or_unknown_parts() {
+        assert_eq!(index_kind_label("/data/x.vcf.gz.tbi"), "tbi");
+        assert_eq!(index_kind_label("x.vcf.gz.CSI"), "csi");
+        assert_eq!(index_kind_label("s3://b/reads.bam.bai"), "bai");
+        let signed = "https://b.s3.amazonaws.com/x.vcf.gz.tbi?X-Amz-Credential=AKIA%2F20261222&X-Amz-Signature=abc123";
+        assert_eq!(index_kind_label(signed), "tbi");
+        assert_eq!(
+            index_kind_label("https://h/x.vcf.gz.tbi#frag.secret"),
+            "tbi"
+        );
+        assert_eq!(index_kind_label("https://h/download?id=42.tbi"), "index");
+        assert_eq!(index_kind_label("no-extension"), "index");
     }
 }

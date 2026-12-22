@@ -177,3 +177,68 @@ async fn test_bam_indexed_vs_full_scan_correctness_large() -> datafusion::error:
 
     Ok(())
 }
+
+async fn bam_ctx_with_partitions(target: usize) -> datafusion::error::Result<SessionContext> {
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target));
+    let provider = BamTableProvider::new(
+        "tests/multi_chrom_large.bam".to_string(),
+        None,
+        true,
+        None,
+        false,
+        true,
+        100,
+        None,
+    )
+    .await?;
+    ctx.register_table("bam", Arc::new(provider))?;
+    Ok(ctx)
+}
+
+/// Test: a bounded BAM region split across partitions keeps its explicit end (each read counted
+/// once, none beyond the end), and a bound beyond the BAI range (2^29 - 1) is clamped for the
+/// index query only.
+#[tokio::test]
+async fn test_bam_bounded_region_split_and_clamped_bound_large() -> datafusion::error::Result<()> {
+    // chr1 start positions from an unbounded scan: the expected counts for any range.
+    let ctx1 = bam_ctx_with_partitions(1).await?;
+    let batches = ctx1
+        .sql("SELECT start FROM bam WHERE chrom = 'chr1'")
+        .await?
+        .collect()
+        .await?;
+    let mut starts: Vec<u64> = Vec::new();
+    for b in &batches {
+        let col = datafusion::arrow::compute::cast(
+            b.column(0),
+            &datafusion::arrow::datatypes::DataType::UInt64,
+        )?;
+        let col = col
+            .as_any()
+            .downcast_ref::<datafusion::arrow::array::UInt64Array>()
+            .expect("u64 starts");
+        starts.extend(col.iter().flatten());
+    }
+    assert_eq!(starts.len(), 1662);
+    starts.sort_unstable();
+    let (lo, hi) = (starts[starts.len() / 4], starts[3 * starts.len() / 4]);
+    let expected = starts.iter().filter(|&&s| s >= lo && s <= hi).count() as u64;
+
+    for target in [1usize, 4, 8] {
+        let ctx = bam_ctx_with_partitions(target).await?;
+        let bounded =
+            format!("SELECT * FROM bam WHERE chrom = 'chr1' AND start BETWEEN {lo} AND {hi}");
+        assert_eq!(
+            count_rows(&ctx, &bounded).await,
+            expected,
+            "bounded region at target={target}"
+        );
+        let clamped = "SELECT * FROM bam WHERE chrom = 'chr1' AND start <= 600000000";
+        assert_eq!(
+            count_rows(&ctx, clamped).await,
+            1662,
+            "bound beyond BAI range at target={target}"
+        );
+    }
+    Ok(())
+}
