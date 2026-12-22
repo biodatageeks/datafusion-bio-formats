@@ -894,10 +894,24 @@ pub fn read_vcf_index_kind(index_path: &str) -> Result<VcfIndexKind, Error> {
     let csi_first = index_path.to_ascii_lowercase().ends_with(".csi");
     let read_tbi = || noodles_tabix::fs::read(index_path).map(VcfIndexKind::Tabix);
     let read_csi = || noodles_csi::fs::read(index_path).map(VcfIndexKind::Csi);
+    // On failure, report the error of the preferred format and log the other one.
+    let log_other = |other: Error, tried: &str| {
+        log::debug!("VCF index {index_path}: also not a {tried} index: {other}");
+    };
     if csi_first {
-        read_csi().or_else(|e| read_tbi().map_err(|_| e))
+        read_csi().or_else(|e| {
+            read_tbi().map_err(|other| {
+                log_other(other, "TBI");
+                e
+            })
+        })
     } else {
-        read_tbi().or_else(|e| read_csi().map_err(|_| e))
+        read_tbi().or_else(|e| {
+            read_csi().map_err(|other| {
+                log_other(other, "CSI");
+                e
+            })
+        })
     }
 }
 
@@ -987,7 +1001,6 @@ fn fallback_size_estimates(
 /// For each region, this reads the index and finds the min/max compressed
 /// byte offsets across all bins for the corresponding reference sequence. The
 /// difference gives a rough estimate of how many compressed bytes that region spans.
-/// Despite the historical name, CSI indexes (any `min_shift`/`depth`) are supported.
 ///
 /// # Arguments
 ///
@@ -995,12 +1008,14 @@ fn fallback_size_estimates(
 /// * `regions` - Genomic regions to estimate sizes for
 /// * `contig_names` - Contig names from the VCF header (in order)
 /// * `contig_lengths` - Contig lengths from the VCF header (for sub-region splitting)
-pub fn estimate_sizes_from_tbi(
+pub fn estimate_sizes_from_index(
     index_path: &str,
     regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
     contig_names: &[String],
     contig_lengths: &[u64],
 ) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
+    // `estimate_sizes_from_binning_index` is generic over the concrete index type (it walks
+    // that index's reference sequences and bins), so each arm instantiates it for its type.
     match read_vcf_index_kind(index_path) {
         Ok(VcfIndexKind::Tabix(index)) => {
             estimate_sizes_from_binning_index(&index, regions, contig_names, contig_lengths)
@@ -1015,18 +1030,20 @@ pub fn estimate_sizes_from_tbi(
     }
 }
 
-/// Format-neutral alias of [`estimate_sizes_from_tbi`] (TBI or CSI).
-pub fn estimate_sizes_from_index(
+/// Former name of [`estimate_sizes_from_index`], kept for compatibility.
+#[deprecated(note = "handles TBI and CSI; use `estimate_sizes_from_index`")]
+pub fn estimate_sizes_from_tbi(
     index_path: &str,
     regions: &[datafusion_bio_format_core::genomic_filter::GenomicRegion],
     contig_names: &[String],
     contig_lengths: &[u64],
 ) -> Vec<datafusion_bio_format_core::partition_balancer::RegionSizeEstimate> {
-    estimate_sizes_from_tbi(index_path, regions, contig_names, contig_lengths)
+    estimate_sizes_from_index(index_path, regions, contig_names, contig_lengths)
 }
 
 /// First bin id of binning level `level` (0 = root): (8^level - 1) / 7.
 fn level_first_bin(level: u32) -> usize {
+    debug_assert!(3 * level < usize::BITS, "binning index depth out of range");
     ((1usize << (3 * level)) - 1) / 7
 }
 
@@ -1042,7 +1059,7 @@ where
     use datafusion_bio_format_core::partition_balancer::RegionSizeEstimate;
     use noodles_csi::binning_index::BinningIndex;
 
-    // TBI always uses min_shift=14, depth=5 (same as BAI); CSI carries its own.
+    // TBI always uses min_shift=14, depth=5 (the same bin geometry as BAI); CSI carries its own.
     let min_shift = u32::from(index.min_shift());
     let depth = u32::from(index.depth());
     let leaf_first = level_first_bin(depth);
@@ -1257,7 +1274,7 @@ mod tests {
         assert!(!contig_names.is_empty(), "TBI should have contig names");
         let regions = vcf_regions(&contig_names);
 
-        let estimates = estimate_sizes_from_tbi(&tbi_path, &regions, &contig_names, &[]);
+        let estimates = estimate_sizes_from_index(&tbi_path, &regions, &contig_names, &[]);
 
         assert_eq!(estimates.len(), contig_names.len());
         for est in &estimates {
@@ -1289,7 +1306,7 @@ mod tests {
             .collect();
 
         let estimates =
-            estimate_sizes_from_tbi(&tbi_path, &regions, &contig_names, &contig_lengths);
+            estimate_sizes_from_index(&tbi_path, &regions, &contig_names, &contig_lengths);
 
         assert_eq!(estimates.len(), contig_names.len());
         for (i, est) in estimates.iter().enumerate() {
@@ -1312,7 +1329,7 @@ mod tests {
         );
         let regions = vcf_regions(&index_contig_names);
 
-        let baseline = estimate_sizes_from_tbi(&tbi_path, &regions, &index_contig_names, &[]);
+        let baseline = estimate_sizes_from_index(&tbi_path, &regions, &index_contig_names, &[]);
 
         let mut misaligned_contigs = vec![
             "__extra_before_1".to_string(),
@@ -1320,7 +1337,7 @@ mod tests {
         ];
         misaligned_contigs.extend(index_contig_names.iter().cloned());
         let misaligned_lengths = vec![0u64; misaligned_contigs.len()];
-        let with_misaligned = estimate_sizes_from_tbi(
+        let with_misaligned = estimate_sizes_from_index(
             &tbi_path,
             &regions,
             &misaligned_contigs,

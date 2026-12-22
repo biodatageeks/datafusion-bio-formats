@@ -1124,22 +1124,24 @@ impl VcfTableProvider {
                         .collect()
                 };
 
-            let index_names: Vec<String> = match index_format.unwrap_or(IndexFormat::TBI) {
-                IndexFormat::TBI => match noodles_tabix::fs::read(idx_path) {
-                    Ok(index) => index.header().map(extract_names).unwrap_or_default(),
-                    Err(e) => {
-                        debug!("Failed to read TBI index header: {e}");
-                        Vec::new()
+            // Same format detection (extension first, then the other format) as the indexed
+            // reader, so planning and execution agree on the index and its contigs.
+            let index_names: Vec<String> = match index_format {
+                None | Some(IndexFormat::TBI) | Some(IndexFormat::CSI) => {
+                    match crate::storage::read_vcf_index_kind(idx_path) {
+                        Ok(crate::storage::VcfIndexKind::Tabix(index)) => {
+                            index.header().map(extract_names).unwrap_or_default()
+                        }
+                        Ok(crate::storage::VcfIndexKind::Csi(index)) => {
+                            index.header().map(extract_names).unwrap_or_default()
+                        }
+                        Err(e) => {
+                            debug!("Failed to read VCF index header: {e}");
+                            Vec::new()
+                        }
                     }
-                },
-                IndexFormat::CSI => match noodles_csi::fs::read(idx_path) {
-                    Ok(index) => index.header().map(extract_names).unwrap_or_default(),
-                    Err(e) => {
-                        debug!("Failed to read CSI index header: {e}");
-                        Vec::new()
-                    }
-                },
-                other => {
+                }
+                Some(other) => {
                     debug!("Unsupported index format for VCF contig extraction: {other:?}");
                     Vec::new()
                 }
@@ -1445,7 +1447,7 @@ impl TableProvider for VcfTableProvider {
                             &self.contig_lengths,
                         )
                     }
-                    VcfInputFormat::Vcf => crate::storage::estimate_sizes_from_tbi(
+                    VcfInputFormat::Vcf => crate::storage::estimate_sizes_from_index(
                         index_path,
                         &regions,
                         &self.contig_names,

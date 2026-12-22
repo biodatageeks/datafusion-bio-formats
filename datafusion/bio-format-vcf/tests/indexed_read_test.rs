@@ -521,3 +521,79 @@ async fn test_vcf_csi_min_shift_12_bounded_region_split() -> datafusion::error::
     }
     Ok(())
 }
+
+/// Copy a VCF and an index into a temp dir as `x.vcf.gz` + `x.vcf.gz.<ext>`.
+fn vcf_with_index_as(vcf: &str, index: &str, ext: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("x.vcf.gz");
+    std::fs::copy(vcf, &path).expect("copy vcf");
+    std::fs::copy(index, dir.path().join(format!("x.vcf.gz.{ext}"))).expect("copy index");
+    (dir, path.to_string_lossy().into_owned())
+}
+
+/// Test: an index whose extension names the other format still works (fallback in both
+/// directions) and gives the same counts as the correctly named index.
+#[tokio::test]
+async fn test_vcf_index_format_fallback_both_directions() -> datafusion::error::Result<()> {
+    let cases = [
+        (
+            "tests/multi_chrom_csi.vcf.gz",
+            "tests/multi_chrom_csi.vcf.gz.csi",
+            "tbi",
+        ),
+        (
+            "tests/multi_chrom.vcf.gz",
+            "tests/multi_chrom.vcf.gz.tbi",
+            "csi",
+        ),
+    ];
+    for (vcf, index, ext) in cases {
+        let (_dir, path) = vcf_with_index_as(vcf, index, ext);
+        for target in [1usize, 4] {
+            let ctx = SessionContext::new_with_config(
+                SessionConfig::new().with_target_partitions(target),
+            );
+            register_vcf(&ctx, "v", &path).await?;
+            assert_eq!(
+                count_value(&ctx, "SELECT count(*) FROM v").await,
+                1000,
+                "{index} as .{ext}"
+            );
+            assert_eq!(
+                count_value(&ctx, "SELECT count(*) FROM v WHERE chrom = '22'").await,
+                500,
+                "{index} as .{ext}, region"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Test: planning uses the same index detection as the reader. The header declares only
+/// contig 21, the records and the CSI index cover 21 and 22, and the CSI is stored under a
+/// `.tbi` name: a full count must still include chromosome 22 (regression: planning read the
+/// index as TBI, failed, kept only the header contigs and silently dropped 500 rows).
+#[tokio::test]
+async fn test_vcf_planning_contigs_from_index_under_other_name() -> datafusion::error::Result<()> {
+    let (_dir, path) = vcf_with_index_as(
+        "tests/data/header_contig21_only.vcf.gz",
+        "tests/data/header_contig21_only.vcf.gz.csi",
+        "tbi",
+    );
+    for target in [1usize, 4] {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target));
+        register_vcf(&ctx, "v", &path).await?;
+        assert_eq!(
+            count_value(&ctx, "SELECT count(*) FROM v").await,
+            1000,
+            "target={target}"
+        );
+        assert_eq!(
+            count_value(&ctx, "SELECT count(*) FROM v WHERE chrom = '22'").await,
+            500,
+            "target={target}"
+        );
+    }
+    Ok(())
+}
