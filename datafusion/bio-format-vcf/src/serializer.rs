@@ -1229,13 +1229,18 @@ fn build_info_string(
             continue;
         }
 
-        if let Some(value_str) = encoding.value_string(column.as_ref(), row)? {
-            if value_str == "true" {
-                // Flag type - just include the name
+        // Only Boolean columns are VCF Flag fields (Type=Flag, Number=0):
+        // emit the bare key when true and omit when false. Every other column
+        // type writes KEY=value regardless of its text.
+        if let Some(arr) = column.as_any().downcast_ref::<BooleanArray>() {
+            if arr.value(row) {
                 info_parts.push(field_name.to_string());
-            } else if value_str != "false" {
-                info_parts.push(format!("{field_name}={value_str}"));
             }
+            continue;
+        }
+
+        if let Some(value_str) = encoding.value_string(column.as_ref(), row)? {
+            info_parts.push(format!("{field_name}={value_str}"));
         }
     }
 
@@ -1373,10 +1378,6 @@ fn extract_info_value_string<const N: usize>(
 
     if let Some(arr) = array.as_any().downcast_ref::<Float64Array>() {
         return Ok(Some(format_vcf_float(arr.value(row))));
-    }
-
-    if let Some(arr) = array.as_any().downcast_ref::<BooleanArray>() {
-        return Ok(Some(arr.value(row).to_string()));
     }
 
     // Handle Utf8 (StringArray), LargeUtf8 (LargeStringArray), and Utf8View (StringViewArray)
@@ -1778,7 +1779,8 @@ fn extract_sample_value_string(array: &dyn Array, row: usize) -> Result<String> 
 mod tests {
     use super::*;
     use datafusion::arrow::array::{
-        ArrayRef, Float64Builder, Int32Builder, ListBuilder, StringBuilder, StructArray,
+        ArrayRef, Float64Builder, Int32Builder, LargeListBuilder, LargeStringBuilder, ListBuilder,
+        StringBuilder, StructArray,
     };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion_bio_format_core::metadata::{
@@ -3734,5 +3736,68 @@ mod tests {
         assert_eq!(cols[8], "GT:DP");
         assert_eq!(cols[9], "0/1:25");
         assert_eq!(cols[10], "1/1:30");
+    }
+
+    #[test]
+    fn string_info_true_and_false_are_not_written_as_flags() {
+        let utf8 = info_with_column(
+            Field::new("ST", DataType::Utf8, true),
+            Arc::new(StringArray::from(vec![Some("true"), Some("false")])),
+        );
+        assert_eq!(utf8, vec!["ST=true", "ST=false"]);
+
+        let large_utf8 = info_with_column(
+            Field::new("ST", DataType::LargeUtf8, true),
+            Arc::new(LargeStringArray::from(vec![Some("true"), Some("false")])),
+        );
+        assert_eq!(large_utf8, vec!["ST=true", "ST=false"]);
+
+        let utf8_view = info_with_column(
+            Field::new("ST", DataType::Utf8View, true),
+            Arc::new(StringViewArray::from(vec![Some("true"), Some("false")])),
+        );
+        assert_eq!(utf8_view, vec!["ST=true", "ST=false"]);
+    }
+
+    #[test]
+    fn single_element_string_list_info_true_and_false_are_not_written_as_flags() {
+        let mut list = ListBuilder::new(StringBuilder::new());
+        list.values().append_value("true");
+        list.append(true);
+        list.values().append_value("false");
+        list.append(true);
+        let list_info = info_with_column(
+            Field::new(
+                "SL",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Arc::new(list.finish()),
+        );
+        assert_eq!(list_info, vec!["SL=true", "SL=false"]);
+
+        let mut large_list = LargeListBuilder::new(LargeStringBuilder::new());
+        large_list.values().append_value("true");
+        large_list.append(true);
+        large_list.values().append_value("false");
+        large_list.append(true);
+        let large_list_info = info_with_column(
+            Field::new(
+                "SL",
+                DataType::LargeList(Arc::new(Field::new("item", DataType::LargeUtf8, true))),
+                true,
+            ),
+            Arc::new(large_list.finish()),
+        );
+        assert_eq!(large_list_info, vec!["SL=true", "SL=false"]);
+    }
+
+    #[test]
+    fn boolean_info_still_writes_as_flag() {
+        let flag = info_with_column(
+            Field::new("FL", DataType::Boolean, false),
+            Arc::new(BooleanArray::from(vec![true, false])),
+        );
+        assert_eq!(flag, vec!["FL", "."]);
     }
 }
