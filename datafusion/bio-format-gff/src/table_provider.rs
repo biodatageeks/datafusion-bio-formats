@@ -1,29 +1,28 @@
-use crate::filter_utils::can_push_down_filter;
-use crate::physical_exec::GffExec;
-use crate::storage::IndexedGffReader;
+use crate::decoder::GffDecoder;
+use crate::physical_exec::{GffExec, ReadPath};
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
 use datafusion::datasource::TableType;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::{
     ExecutionPlan, PlanProperties,
     execution_plan::{Boundedness, EmissionType},
 };
 use datafusion_bio_format_core::COORDINATE_SYSTEM_METADATA_KEY;
-use datafusion_bio_format_core::genomic_filter::{
-    build_full_scan_regions, extract_genomic_regions, is_genomic_coordinate_filter,
-};
 use datafusion_bio_format_core::index_utils::discover_gff_index;
-use datafusion_bio_format_core::object_storage::{
-    ObjectStorageOptions, StorageType, get_storage_type,
+use datafusion_bio_format_core::line_source::is_local;
+use datafusion_bio_format_core::object_storage::ObjectStorageOptions;
+use datafusion_bio_format_core::pushdown::{
+    IndexedScan, ScanCounters, ScanFilter, ScanSpec, classify_filters, region_filters,
 };
-use datafusion_bio_format_core::partition_balancer::balance_partitions;
 use log::debug;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 /// Constructs schema on-demand based on requested attribute fields from Python layer
 /// This eliminates the need for file scanning and supports two distinct modes:
@@ -115,21 +114,23 @@ fn determine_schema_on_demand(
 /// Implements the TableProvider trait to enable seamless SQL queries on GFF files.
 /// Features include:
 /// - Projection-driven schema construction for attribute columns
-/// - Filter pushdown support for efficient predicate evaluation
+/// - Filter pushdown: every filter DataFusion can compile is evaluated inside the scan,
+///   on the values the scan emits
+/// - Region queries through a TBI/CSI index
 /// - Support for local and cloud storage (S3, GCS, Azure)
 /// - Compressed and uncompressed file handling
 #[derive(Clone, Debug)]
 pub struct GffTableProvider {
     file_path: String,
-    attr_fields: Option<Vec<String>>,
     schema: SchemaRef,
     object_storage_options: Option<ObjectStorageOptions>,
     /// If true, output 0-based half-open coordinates; if false, 1-based closed coordinates
     coordinate_system_zero_based: bool,
-    /// Path to the TBI/CSI index file, if discovered
-    index_path: Option<String>,
-    /// Contig names extracted from the index header
-    contig_names: Vec<String>,
+    /// The TBI/CSI index of a local file, if one was found and is usable
+    index: Option<Arc<IndexedScan>>,
+    raw_prefilter: bool,
+    object_storage_reader: bool,
+    counters: Arc<ScanCounters>,
 }
 
 impl GffTableProvider {
@@ -153,39 +154,58 @@ impl GffTableProvider {
         coordinate_system_zero_based: bool,
     ) -> datafusion::common::Result<Self> {
         // Schema construction based on Python-provided attribute fields
-        let schema = determine_schema_on_demand(attr_fields.clone(), coordinate_system_zero_based)?;
+        let schema = determine_schema_on_demand(attr_fields, coordinate_system_zero_based)?;
 
-        // Auto-discover index file for local BGZF-compressed files
-        let storage_type = get_storage_type(file_path.clone());
-        let (index_path, contig_names) = if matches!(storage_type, StorageType::LOCAL) {
-            if let Some((idx_path, idx_fmt)) = discover_gff_index(&file_path) {
-                debug!("Discovered GFF index: {idx_path} (format: {idx_fmt:?})");
-                // Read contig names from the index
-                match IndexedGffReader::new(&file_path, &idx_path) {
-                    Ok(reader) => (Some(idx_path), reader.contig_names().to_vec()),
-                    Err(e) => {
-                        debug!("GFF index is not usable, reading sequentially: {e}");
-                        (None, Vec::new())
+        // Auto-discover the index of a local BGZF-compressed file. An index that cannot
+        // be read, or that names no reference sequence, is not used.
+        let index = if is_local(&file_path) {
+            discover_gff_index(&file_path).and_then(|(index_path, format)| {
+                debug!("Discovered GFF index: {index_path} (format: {format:?})");
+                match IndexedScan::open(&index_path) {
+                    Ok(index) => Some(Arc::new(index)),
+                    Err(error) => {
+                        debug!("GFF index is not usable, reading sequentially: {error}");
+                        None
                     }
                 }
-            } else {
-                (None, Vec::new())
-            }
+            })
         } else {
-            (None, Vec::new())
+            None
         };
 
-        debug!("GffTableProvider::new - constructed schema for file: {file_path}");
-
         Ok(Self {
+            object_storage_reader: !is_local(&file_path),
             file_path,
-            attr_fields, // Store original Python-provided fields for execution
-            schema,      // Pre-constructed based on request
+            schema,
             object_storage_options,
             coordinate_system_zero_based,
-            index_path,
-            contig_names,
+            index,
+            raw_prefilter: true,
+            counters: Arc::new(ScanCounters::default()),
         })
+    }
+
+    /// Test switch: turns off the rejection of records on raw bytes. The rows returned
+    /// are the same with and without it.
+    #[doc(hidden)]
+    pub fn with_raw_prefilter(mut self, enabled: bool) -> Self {
+        self.raw_prefilter = enabled;
+        self
+    }
+
+    /// Test switch: reads a local file through the object storage layer, the path a
+    /// remote file takes, without its index.
+    #[doc(hidden)]
+    pub fn with_object_storage_reader(mut self) -> Self {
+        self.object_storage_reader = true;
+        self.index = None;
+        self
+    }
+
+    /// What the scans of this provider (and of its clones) did, for tests.
+    #[doc(hidden)]
+    pub fn scan_counters(&self) -> Arc<ScanCounters> {
+        Arc::clone(&self.counters)
     }
 }
 
@@ -197,35 +217,13 @@ impl TableProvider for GffTableProvider {
 
     fn table_type(&self) -> TableType {
         TableType::Base
-        // todo!()
     }
 
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        debug!(
-            "GffTableProvider::supports_filters_pushdown with {} filters",
-            filters.len()
-        );
-
-        let pushdown_support = filters
-            .iter()
-            .map(|expr| {
-                if self.index_path.is_some() && is_genomic_coordinate_filter(expr) {
-                    debug!("GFF filter can be pushed down (indexed): {expr:?}");
-                    TableProviderFilterPushDown::Inexact
-                } else if can_push_down_filter(expr, &self.schema) {
-                    debug!("GFF filter can be pushed down (record-level): {expr:?}");
-                    TableProviderFilterPushDown::Inexact
-                } else {
-                    debug!("GFF filter cannot be pushed down: {expr:?}");
-                    TableProviderFilterPushDown::Unsupported
-                }
-            })
-            .collect();
-
-        Ok(pushdown_support)
+        Ok(classify_filters(filters, &self.schema))
     }
 
     async fn scan(
@@ -233,164 +231,75 @@ impl TableProvider for GffTableProvider {
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
-        limit: Option<usize>,
+        _limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        debug!(
-            "GffTableProvider::scan - {} filters received, index={}, contig_names={:?}",
-            filters.len(),
-            self.index_path.is_some(),
-            self.contig_names
-        );
-        for (i, f) in filters.iter().enumerate() {
-            debug!("  filter[{i}]: {f:?}");
-        }
+        let decoder = GffDecoder::new(&self.schema, self.coordinate_system_zero_based);
 
-        fn project_schema(schema: &SchemaRef, projection: Option<&Vec<usize>>) -> SchemaRef {
-            match projection {
-                Some(indices) if indices.is_empty() => {
-                    // For empty projections (COUNT(*)), return an empty schema with preserved metadata
-                    let empty_fields: Vec<Field> = vec![];
-                    Arc::new(Schema::new_with_metadata(
-                        empty_fields,
-                        schema.metadata().clone(),
-                    ))
-                }
-                Some(indices) => {
-                    let projected_fields: Vec<Field> =
-                        indices.iter().map(|&i| schema.field(i).clone()).collect();
-                    Arc::new(Schema::new_with_metadata(
-                        projected_fields,
-                        schema.metadata().clone(),
-                    ))
-                }
-                None => schema.clone(),
-            }
-        }
-
-        // Schema is already constructed correctly in constructor based on Python categorization
-        // Just apply DataFusion's standard projection logic
-        let projected_schema = project_schema(&self.schema, projection);
-        debug!(
-            "GFF projected schema has {} columns",
-            projected_schema.fields().len()
-        );
-
-        // Filter the provided filters to only include those that can be pushed down
-        let pushable_filters: Vec<Expr> = filters
-            .iter()
-            .filter(|expr| can_push_down_filter(expr, &self.schema))
-            .cloned()
-            .collect();
-
-        debug!(
-            "GffTableProvider::scan - {} filters can be pushed down out of {} total",
-            pushable_filters.len(),
-            filters.len()
-        );
-
-        // Indexed path: use TBI/CSI index for region-based queries
-        if let Some(ref index_path) = self.index_path {
-            let analysis = extract_genomic_regions(filters, self.coordinate_system_zero_based);
-
-            if analysis.unsatisfiable {
-                debug!("GFF scan: genomic filters are unsatisfiable, returning empty scan");
-                return Ok(Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-                    projected_schema,
-                )));
-            }
-
-            let regions = if !analysis.regions.is_empty() {
+        // With an index: which regions to read, and which filters they already answer.
+        let (read_path, answered) = match &self.index {
+            Some(index) => {
+                let plan = index.plan(
+                    region_filters(filters, &self.schema),
+                    self.coordinate_system_zero_based,
+                    state.config().target_partitions(),
+                );
                 debug!(
-                    "GFF scan: using {} filter-derived region(s)",
-                    analysis.regions.len()
+                    "GFF indexed scan: {} partition(s), {} filter(s) answered by the index",
+                    plan.partitions.len(),
+                    plan.answered.len()
                 );
-                for r in &analysis.regions {
-                    debug!("  region: {}:{:?}-{:?}", r.chrom, r.start, r.end);
-                }
-                analysis.regions
-            } else if !self.contig_names.is_empty() {
-                debug!(
-                    "GFF scan: no genomic filters pushed down, using full-scan on {} contig(s)",
-                    self.contig_names.len()
-                );
-                build_full_scan_regions(&self.contig_names)
-            } else {
-                debug!("GFF scan: no index regions available, falling back to sequential scan");
-                Vec::new()
-            };
-
-            if !regions.is_empty() {
-                // Use balanced partitioning with index size estimates
-                let target_partitions = state.config().target_partitions();
-                let estimates = crate::storage::estimate_sizes_from_index(
-                    index_path,
-                    &regions,
-                    &self.contig_names,
-                    &[], // GFF typically lacks contig length info
-                );
-                let assignments =
-                    datafusion_bio_format_core::partition_balancer::restrict_to_query_bounds(
-                        balance_partitions(estimates, target_partitions),
-                        &regions,
-                    );
-                let num_partitions = assignments.len();
-
-                // Collect residual filters for record-level evaluation
-                let residual_filters: Vec<Expr> = filters
-                    .iter()
-                    .filter(|expr| can_push_down_filter(expr, &self.schema))
-                    .cloned()
-                    .collect();
-
-                debug!(
-                    "GFF indexed scan: {} partitions (from {} regions, target {}), {} residual filters",
-                    num_partitions,
-                    assignments.iter().map(|a| a.regions.len()).sum::<usize>(),
-                    target_partitions,
-                    residual_filters.len()
-                );
-
-                return Ok(Arc::new(GffExec {
-                    cache: Arc::new(PlanProperties::new(
-                        EquivalenceProperties::new(projected_schema.clone()),
-                        Partitioning::UnknownPartitioning(num_partitions),
-                        EmissionType::Final,
-                        Boundedness::Bounded,
-                    )),
-                    file_path: self.file_path.clone(),
-                    attr_fields: self.attr_fields.clone(),
-                    schema: projected_schema.clone(),
-                    projection: projection.cloned(),
-                    filters: pushable_filters,
-                    limit,
-                    object_storage_options: self.object_storage_options.clone(),
-                    coordinate_system_zero_based: self.coordinate_system_zero_based,
-                    partition_assignments: Some(assignments),
-                    index_path: Some(index_path.clone()),
-                    residual_filters,
-                }));
+                (
+                    ReadPath::Indexed(Arc::clone(index), plan.partitions),
+                    plan.answered,
+                )
             }
-        }
+            None if self.object_storage_reader => (ReadPath::ObjectStorage, Vec::new()),
+            None => (ReadPath::Sequential, Vec::new()),
+        };
 
-        // Fallback: sequential full scan (no index or no regions)
+        let filter = ScanFilter::try_new(state, filters, &self.schema, &answered, &decoder)?;
+        self.counters.filters_evaluated.store(
+            filter
+                .as_ref()
+                .filter(|filter| filter.removes_rows())
+                .map_or(0, ScanFilter::predicate_count),
+            Ordering::Relaxed,
+        );
+        self.counters
+            .filters_answered
+            .store(answered.len(), Ordering::Relaxed);
+        let spec = Arc::new(ScanSpec::new(
+            decoder,
+            &self.schema,
+            projection.map(|projection| projection.as_slice()),
+            filter,
+            self.raw_prefilter,
+            Arc::clone(&self.counters),
+        ));
+        let projected_schema = Arc::clone(spec.output_schema());
+
+        let partitions = match &read_path {
+            // No region to read: an unknown chromosome or a range that holds no record.
+            ReadPath::Indexed(_, partitions) if partitions.is_empty() => {
+                return Ok(Arc::new(EmptyExec::new(projected_schema)));
+            }
+            ReadPath::Indexed(_, partitions) => partitions.len(),
+            _ => 1,
+        };
+
         Ok(Arc::new(GffExec {
             cache: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(projected_schema.clone()),
-                Partitioning::UnknownPartitioning(1),
+                Partitioning::UnknownPartitioning(partitions),
                 EmissionType::Final,
                 Boundedness::Bounded,
             )),
             file_path: self.file_path.clone(),
-            attr_fields: self.attr_fields.clone(),
-            schema: projected_schema.clone(),
+            schema: projected_schema,
             projection: projection.cloned(),
-            filters: pushable_filters,
-            limit,
-            object_storage_options: self.object_storage_options.clone(),
-            coordinate_system_zero_based: self.coordinate_system_zero_based,
-            partition_assignments: None,
-            index_path: None,
-            residual_filters: Vec::new(),
+            object_storage_options: self.object_storage_options.clone().unwrap_or_default(),
+            spec,
+            read_path,
         }))
     }
 }

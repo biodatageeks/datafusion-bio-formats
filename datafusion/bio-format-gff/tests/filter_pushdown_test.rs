@@ -140,16 +140,44 @@ async fn test_supports_filters_pushdown_unsupported() -> Result<(), Box<dyn std:
 
     let table = GffTableProvider::new(file_path, None, Some(object_storage_options), true)?;
 
-    // Test unsupported filter (function call)
-    let filter_expr = Expr::IsNull(Box::new(col("chrom")));
-    let filters = vec![&filter_expr];
-
-    let pushdown_result = table.supports_filters_pushdown(&filters)?;
-    assert_eq!(pushdown_result.len(), 1);
+    // A filter the scan cannot evaluate stays with DataFusion: a volatile one, one on a
+    // column the table does not have, one that reads no column.
+    let volatile = col("score").gt(datafusion::prelude::random());
+    let unknown_column = col("no_such_column").eq(lit("x"));
+    let no_column = lit(true);
+    for filter in [&volatile, &unknown_column, &no_column] {
+        let result = table.supports_filters_pushdown(&[filter])?;
+        assert!(matches!(
+            result[0],
+            TableProviderFilterPushDown::Unsupported
+        ));
+    }
+    // A predicate that cannot fail is evaluated in the scan.
+    let is_null = Expr::IsNull(Box::new(col("chrom")));
+    let result = table.supports_filters_pushdown(&[&is_null])?;
+    assert!(matches!(result[0], TableProviderFilterPushDown::Inexact));
+    // So is a function that cannot fail, alone or next to another plain predicate.
+    let upper = datafusion::prelude::upper(col("type")).eq(lit("GENE"));
+    let result = table.supports_filters_pushdown(&[&is_null, &upper])?;
+    for pushed in &result {
+        assert!(matches!(pushed, TableProviderFilterPushDown::Inexact));
+    }
+    // A filter that can fail (a cast from text) is not evaluated by the scan.
+    let cast =
+        datafusion::prelude::cast(col("source"), datafusion::arrow::datatypes::DataType::Int32)
+            .gt(lit(0));
+    let result = table.supports_filters_pushdown(&[&cast])?;
     assert!(matches!(
-        pushdown_result[0],
+        result[0],
         TableProviderFilterPushDown::Unsupported
     ));
+    // Next to a plain predicate both reach the scan. It removes no row with them, and
+    // uses the plain one only to decide a record it cannot emit.
+    let result = table.supports_filters_pushdown(&[&is_null, &cast])?;
+    assert_eq!(result.len(), 2);
+    for pushed in &result {
+        assert!(matches!(pushed, TableProviderFilterPushDown::Inexact));
+    }
 
     Ok(())
 }
