@@ -1448,3 +1448,53 @@ chr1\t100\t.\tA\tG\t50\tPASS\tfmt_DP=x\tGT:DP\t0|1:10\t1/1:20\n";
         vec![vec!["GT:DP", "0|1:10", "1/1:20"]]
     );
 }
+
+#[tokio::test]
+async fn string_info_true_and_false_roundtrip_verbatim() {
+    let dir = tempfile::tempdir().unwrap();
+    let input_path = dir.path().join("string_true_false_in.vcf");
+    let output_path = dir.path().join("string_true_false_out.vcf");
+
+    let vcf = "##fileformat=VCFv4.2\n\
+##contig=<ID=chr22>\n\
+##INFO=<ID=ST,Number=1,Type=String,Description=\"A string\">\n\
+##INFO=<ID=SL,Number=.,Type=String,Description=\"A string list\">\n\
+##INFO=<ID=FL,Number=0,Type=Flag,Description=\"A flag\">\n\
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+chr22\t16592176\tr1\tA\tG\t.\t.\tST=true;SL=a,b\n\
+chr22\t16592176\tr2\tA\tG\t.\t.\tST=false;SL=true\n\
+chr22\t16592176\tr3\tA\tG\t.\t.\tST=x;SL=false;FL\n";
+    fs::write(&input_path, vcf).await.unwrap();
+
+    let ctx = SessionContext::new();
+    let source = create_read_provider(input_path.to_str().unwrap(), None, None);
+    let source_schema = source.schema();
+    let info_fields = vec!["ST".to_string(), "SL".to_string(), "FL".to_string()];
+    ctx.register_table("source", Arc::new(source)).unwrap();
+    let dest = VcfTableProvider::new_for_write(
+        output_path.to_string_lossy().into_owned(),
+        source_schema,
+        info_fields,
+        vec![],
+        vec![],
+        true,
+    );
+    ctx.register_table("dest", Arc::new(dest)).unwrap();
+    ctx.sql("INSERT OVERWRITE dest SELECT * FROM source")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    let written = fs::read_to_string(&output_path).await.unwrap();
+    let info_cols: Vec<&str> = written
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split('\t').nth(7).unwrap())
+        .collect();
+    assert_eq!(
+        info_cols,
+        vec!["ST=true;SL=a,b", "ST=false;SL=true", "ST=x;SL=false;FL"]
+    );
+}
