@@ -269,6 +269,7 @@ pub struct IndexedBamReader {
     reader: bam::io::Reader<noodles_bgzf::io::Reader<File>>,
     index: Box<dyn BinningIndex + Send + Sync>,
     header: sam::Header,
+    max_position: u64,
 }
 
 /// Read a BAM index using its sidecar extension.
@@ -277,10 +278,24 @@ pub struct IndexedBamReader {
 /// than 2^29 bases, so treating every discovered index as BAI makes those BAMs
 /// unreadable even for full scans.
 pub fn read_bam_index(index_path: &str) -> Result<Box<dyn BinningIndex + Send + Sync>, Error> {
+    read_bam_index_with_max_position(index_path).map(|(index, _)| index)
+}
+
+/// Like [`read_bam_index`], plus the largest position the index accepts as a query bound
+/// (`2^(min_shift + 3 * depth) - 1`: 2^29 - 1 for BAI, larger for a CSI built for long references).
+fn read_bam_index_with_max_position(
+    index_path: &str,
+) -> Result<(Box<dyn BinningIndex + Send + Sync>, u64), Error> {
+    let max =
+        |min_shift: u8, depth: u8| (1u64 << (u32::from(min_shift) + 3 * u32::from(depth))) - 1;
     if index_path.ends_with(".csi") {
-        Ok(Box::new(noodles_csi::fs::read(index_path)?))
+        let index = noodles_csi::fs::read(index_path)?;
+        let max_position = max(index.min_shift(), index.depth());
+        Ok((Box::new(index), max_position))
     } else {
-        Ok(Box::new(bam::bai::fs::read(index_path)?))
+        let index = bam::bai::fs::read(index_path)?;
+        let max_position = max(index.min_shift(), index.depth());
+        Ok((Box::new(index), max_position))
     }
 }
 
@@ -291,7 +306,7 @@ impl IndexedBamReader {
     /// * `file_path` - Path to the BAM file
     /// * `index_path` - Path to the BAI or CSI index file
     pub fn new(file_path: &str, index_path: &str) -> Result<Self, Error> {
-        let index = read_bam_index(index_path)?;
+        let (index, max_position) = read_bam_index_with_max_position(index_path)?;
         let inner = BgzfReader::new(File::open(file_path)?);
         let mut reader = bam::io::Reader::from(inner);
         let header = reader.read_header()?;
@@ -299,7 +314,13 @@ impl IndexedBamReader {
             reader,
             index,
             header,
+            max_position,
         })
+    }
+
+    /// Returns the largest position the index accepts as a query bound.
+    pub fn max_position(&self) -> u64 {
+        self.max_position
     }
 
     /// Returns a reference to the SAM header.

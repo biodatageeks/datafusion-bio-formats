@@ -878,6 +878,7 @@ pub struct IndexedVcfReader {
     reader: vcf::io::Reader<noodles_bgzf::io::Reader<File>>,
     index: noodles_tabix::Index,
     header: vcf::Header,
+    max_position: u64,
 }
 
 impl IndexedVcfReader {
@@ -887,7 +888,11 @@ impl IndexedVcfReader {
     /// * `file_path` - Path to the BGZF-compressed VCF file (.vcf.gz)
     /// * `index_path` - Path to the TBI or CSI index file
     pub fn new(file_path: &str, index_path: &str) -> Result<Self, std::io::Error> {
+        use noodles_csi::binning_index::BinningIndex as _;
+
         let index = noodles_tabix::fs::read(index_path)?;
+        let max_position =
+            (1u64 << (u32::from(index.min_shift()) + 3 * u32::from(index.depth()))) - 1;
         let inner = noodles_bgzf::io::Reader::new(File::open(file_path)?);
         let mut reader = vcf::io::Reader::new(inner);
         let header = read_vcf_header(&mut reader)?;
@@ -895,7 +900,13 @@ impl IndexedVcfReader {
             reader,
             index,
             header,
+            max_position,
         })
+    }
+
+    /// Returns the largest position the index accepts as a query bound.
+    pub fn max_position(&self) -> u64 {
+        self.max_position
     }
 
     /// Returns a reference to the VCF header.

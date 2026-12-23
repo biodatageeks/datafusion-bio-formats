@@ -2878,7 +2878,14 @@ impl DisplayAs for VcfExec {
             }
             None => "*".to_string(),
         };
-        write!(f, "VcfExec: projection=[{proj_str}]")
+        let pushdown = datafusion_bio_format_core::partition_balancer::describe_indexed_scan(
+            self.index_path
+                .as_deref()
+                .map(datafusion_bio_format_core::partition_balancer::index_kind_label),
+            self.partition_assignments.as_deref(),
+            &self.residual_filters,
+        );
+        write!(f, "VcfExec: projection=[{proj_str}]{pushdown}")
     }
 }
 
@@ -3139,7 +3146,13 @@ async fn get_indexed_vcf_stream(
             let region_start_1based = region.start.map(|s| s as u32);
             let region_end_1based = region.end.map(|e| e as u32);
 
-            let noodles_region = build_noodles_region(region)?;
+            // The index can only be queried up to its largest addressable position: clamp the
+            // query, but keep the region's own bounds below, so each record is still kept by
+            // exactly one sub-region.
+            let Some(query_region) = region.clamp_to_index(indexed_reader.max_position()) else {
+                continue;
+            };
+            let noodles_region = build_noodles_region(&query_region)?;
 
             let records = match indexed_reader.query(&noodles_region) {
                 Ok(records) => records,
