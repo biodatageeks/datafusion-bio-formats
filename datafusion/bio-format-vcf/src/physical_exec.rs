@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::storage::{
     IndexedVcfReader, VcfLocalReader, VcfRecordFields, VcfRemoteReader, open_local_vcf_sync,
 };
-use crate::table_provider::{format_to_arrow_type, info_to_arrow_type};
+use crate::table_provider::{format_to_arrow_type, info_to_arrow_type, with_requested_format_keys};
 use async_stream::__private::AsyncStream;
 use async_stream::try_stream;
 use datafusion::arrow::array::{
@@ -998,7 +998,7 @@ async fn get_local_vcf(
         object_storage_options.unwrap_or_default(),
     )
     .await;
-    let header = reader.read_header().await?;
+    let header = with_requested_format_keys(reader.read_header().await?, &format_fields);
     let infos = header.infos();
     let formats = header.formats();
     let mut record_num: usize = 0;
@@ -1239,6 +1239,7 @@ async fn get_local_vcf_sync(
     let stream = async_stream::try_stream! {
         let (mut reader, header) = open_local_vcf_sync(&file_path, compression_type)
             .map_err(|e| DataFusionError::Execution(format!("Failed to open VCF: {e}")))?;
+        let header = with_requested_format_keys(header, &format_fields);
 
         let infos = header.infos();
         let formats = header.formats();
@@ -1526,7 +1527,7 @@ async fn get_remote_vcf_stream(
         object_storage_options.unwrap_or_default(),
     )
     .await;
-    let header = reader.read_header().await?;
+    let header = with_requested_format_keys(reader.read_header().await?, &format_fields);
     let infos = header.infos();
     let formats = header.formats();
     let mut info_builders: (Vec<String>, Vec<DataType>, Vec<OptionalField>) =
@@ -2104,6 +2105,18 @@ impl MultiSampleFormatBuilder {
                 break;
             }
         }
+        // noodles gives a FORMAT of `.` no sample text, and such a record
+        // reads as missing for every sample. A record with FORMAT text but
+        // without a column for each selected sample is truncated.
+        if remaining_selected > 0 && !samples.is_empty() {
+            return Err(datafusion::arrow::error::ArrowError::InvalidArgumentError(
+                format!(
+                    "VCF record has too few sample columns for its FORMAT keys: \
+                     {remaining_selected} of {} selected samples are missing",
+                    self.sample_names.len()
+                ),
+            ));
+        }
 
         // Build: for each FORMAT field, append a list of N sample values.
         let array_pools = ParsedArrayPools {
@@ -2582,7 +2595,9 @@ fn load_formats_single_pass(
         return Ok(());
     }
 
+    let mut samples_seen = 0;
     for (sample_idx, sample) in samples.iter().enumerate().take(sample_count) {
+        samples_seen = sample_idx + 1;
         let base_builder_idx = sample_idx * num_format_fields;
 
         // Reset populated tracking for this sample
@@ -2726,6 +2741,25 @@ fn load_formats_single_pass(
                 format_builders[base_builder_idx + local_idx].append_null()?;
             }
         }
+    }
+
+    // A record with no FORMAT column (`.` or nothing) yields no samples at
+    // all; every builder still needs this row, or the columns come out
+    // shorter than the core ones. (noodles gives a FORMAT of `.` no sample
+    // text.) A record that has FORMAT text but fewer sample columns than
+    // selected samples is truncated instead.
+    if samples_seen < sample_count && !samples.is_empty() {
+        return Err(datafusion::arrow::error::ArrowError::InvalidArgumentError(
+            format!(
+                "VCF record has {samples_seen} sample column(s) for its FORMAT keys, \
+                 but {sample_count} samples are selected"
+            ),
+        ));
+    }
+    for builder in
+        &mut format_builders[samples_seen * num_format_fields..sample_count * num_format_fields]
+    {
+        builder.append_null()?;
     }
 
     Ok(())
@@ -3071,7 +3105,7 @@ async fn get_indexed_vcf_stream(
                 DataFusionError::Execution(format!("Failed to open indexed VCF: {e}"))
             })?;
 
-        let header = indexed_reader.header().clone();
+        let header = with_requested_format_keys(indexed_reader.header().clone(), &format_fields);
         let infos = header.infos();
         let formats = header.formats();
 
