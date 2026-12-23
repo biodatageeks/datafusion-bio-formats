@@ -10,6 +10,7 @@
 
 use datafusion::arrow::array::{Array, Int64Array, UInt64Array};
 use datafusion::catalog::TableProvider;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::*;
 use datafusion_bio_format_core::metadata::VCF_CONTIGS_INDEXED_KEY;
 use datafusion_bio_format_vcf::table_provider::VcfTableProvider;
@@ -412,5 +413,187 @@ async fn test_vcf_contigs_indexed_metadata_csi() -> datafusion::error::Result<()
         "Expected '22' in CSI-indexed contigs: {indexed_contigs:?}"
     );
 
+    Ok(())
+}
+
+/// Output partitions of the VCFExec node in a query's physical plan. An indexed scan of a
+/// bgzipped VCF is split by index regions; without a usable index it is one sequential partition.
+async fn vcf_scan_partitions(ctx: &SessionContext, sql: &str) -> datafusion::error::Result<usize> {
+    fn find(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+        if plan.name() == "VCFExec" {
+            return Some(plan.properties().output_partitioning().partition_count());
+        }
+        plan.children().into_iter().find_map(find)
+    }
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    Ok(find(&plan).expect("VCFExec in plan"))
+}
+
+async fn register_vcf(
+    ctx: &SessionContext,
+    name: &str,
+    path: &str,
+) -> datafusion::error::Result<()> {
+    let provider = VcfTableProvider::new(path.to_string(), Some(Vec::new()), None, None, false)?;
+    ctx.register_table(name, Arc::new(provider))?;
+    Ok(())
+}
+
+/// Test: a VCF with only a `.csi` sidecar gets an indexed scan whose results match the
+/// TBI-indexed copy of the same file (regression: CSI was discovered but read as TBI,
+/// so every indexed scan on a CSI-only VCF failed).
+#[tokio::test]
+async fn test_vcf_csi_only_indexed_scan_matches_tbi() -> datafusion::error::Result<()> {
+    for target in [1usize, 4, 8] {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target));
+        register_vcf(&ctx, "tbi", "tests/multi_chrom.vcf.gz").await?;
+        register_vcf(&ctx, "csi", "tests/multi_chrom_csi.vcf.gz").await?;
+
+        // The CSI-only copy must take the same indexed path as the TBI copy of the same file.
+        for sql in ["chrom = '21'", "chrom IN ('21', '22')"] {
+            let tbi =
+                vcf_scan_partitions(&ctx, &format!("SELECT count(*) FROM tbi WHERE {sql}")).await?;
+            let csi =
+                vcf_scan_partitions(&ctx, &format!("SELECT count(*) FROM csi WHERE {sql}")).await?;
+            assert_eq!(
+                csi, tbi,
+                "CSI vs TBI scan partitions for `{sql}` at target={target}"
+            );
+        }
+
+        for predicate in [
+            "chrom = '21'",
+            "chrom = '22'",
+            "chrom IN ('21', '22')",
+            "chrom = '21' AND start BETWEEN 1 AND 30000000",
+            "chrom = '22' AND start >= 20000000",
+        ] {
+            let tbi =
+                count_value(&ctx, &format!("SELECT count(*) FROM tbi WHERE {predicate}")).await;
+            let csi =
+                count_value(&ctx, &format!("SELECT count(*) FROM csi WHERE {predicate}")).await;
+            assert_eq!(
+                csi, tbi,
+                "CSI vs TBI count for `{predicate}` at target={target}"
+            );
+        }
+        assert_eq!(count_value(&ctx, "SELECT count(*) FROM csi").await, 1000);
+    }
+    Ok(())
+}
+
+/// Test: a CSI with a non-default `min_shift` (bcftools index -c -m 12) splits a bounded
+/// region across partitions with the correct leaf-bin geometry and an exact count.
+#[tokio::test]
+async fn test_vcf_csi_min_shift_12_bounded_region_split() -> datafusion::error::Result<()> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vcf = dir.path().join("large.vcf.gz");
+    std::fs::copy("tests/multi_chrom_large.vcf.gz", &vcf).expect("copy vcf");
+    std::fs::copy(
+        "tests/data/multi_chrom_large.m12.vcf.gz.csi",
+        dir.path().join("large.vcf.gz.csi"),
+    )
+    .expect("copy csi");
+    let vcf = vcf.to_string_lossy().into_owned();
+
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
+    register_vcf(&ctx, "csi", &vcf).await?;
+    register_vcf(&ctx, "tbi", "tests/multi_chrom_large.vcf.gz").await?;
+
+    let sql = "SELECT count(*) FROM csi WHERE chrom = '21' AND start BETWEEN 5100000 AND 5200000";
+    let csi_parts = vcf_scan_partitions(&ctx, sql).await?;
+    let tbi_parts = vcf_scan_partitions(&ctx, &sql.replace("FROM csi", "FROM tbi")).await?;
+    assert!(
+        csi_parts > 1,
+        "bounded region should be split across partitions, got {csi_parts}"
+    );
+    assert_eq!(
+        csi_parts, tbi_parts,
+        "CSI(m=12) and TBI should split the bounded region alike"
+    );
+    assert_eq!(count_value(&ctx, sql).await, 1001);
+
+    for predicate in ["chrom = '21'", "chrom = '22' AND start <= 30000000", "TRUE"] {
+        let tbi = count_value(&ctx, &format!("SELECT count(*) FROM tbi WHERE {predicate}")).await;
+        let csi = count_value(&ctx, &format!("SELECT count(*) FROM csi WHERE {predicate}")).await;
+        assert_eq!(csi, tbi, "CSI(m=12) vs TBI count for `{predicate}`");
+    }
+    Ok(())
+}
+
+/// Copy a VCF and an index into a temp dir as `x.vcf.gz` + `x.vcf.gz.<ext>`.
+fn vcf_with_index_as(vcf: &str, index: &str, ext: &str) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("x.vcf.gz");
+    std::fs::copy(vcf, &path).expect("copy vcf");
+    std::fs::copy(index, dir.path().join(format!("x.vcf.gz.{ext}"))).expect("copy index");
+    (dir, path.to_string_lossy().into_owned())
+}
+
+/// Test: an index whose extension names the other format still works (fallback in both
+/// directions) and gives the same counts as the correctly named index.
+#[tokio::test]
+async fn test_vcf_index_format_fallback_both_directions() -> datafusion::error::Result<()> {
+    let cases = [
+        (
+            "tests/multi_chrom_csi.vcf.gz",
+            "tests/multi_chrom_csi.vcf.gz.csi",
+            "tbi",
+        ),
+        (
+            "tests/multi_chrom.vcf.gz",
+            "tests/multi_chrom.vcf.gz.tbi",
+            "csi",
+        ),
+    ];
+    for (vcf, index, ext) in cases {
+        let (_dir, path) = vcf_with_index_as(vcf, index, ext);
+        for target in [1usize, 4] {
+            let ctx = SessionContext::new_with_config(
+                SessionConfig::new().with_target_partitions(target),
+            );
+            register_vcf(&ctx, "v", &path).await?;
+            assert_eq!(
+                count_value(&ctx, "SELECT count(*) FROM v").await,
+                1000,
+                "{index} as .{ext}"
+            );
+            assert_eq!(
+                count_value(&ctx, "SELECT count(*) FROM v WHERE chrom = '22'").await,
+                500,
+                "{index} as .{ext}, region"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Test: planning uses the same index detection as the reader. The header declares only
+/// contig 21, the records and the CSI index cover 21 and 22, and the CSI is stored under a
+/// `.tbi` name: a full count must still include chromosome 22 (regression: planning read the
+/// index as TBI, failed, kept only the header contigs and silently dropped 500 rows).
+#[tokio::test]
+async fn test_vcf_planning_contigs_from_index_under_other_name() -> datafusion::error::Result<()> {
+    let (_dir, path) = vcf_with_index_as(
+        "tests/data/header_contig21_only.vcf.gz",
+        "tests/data/header_contig21_only.vcf.gz.csi",
+        "tbi",
+    );
+    for target in [1usize, 4] {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_target_partitions(target));
+        register_vcf(&ctx, "v", &path).await?;
+        assert_eq!(
+            count_value(&ctx, "SELECT count(*) FROM v").await,
+            1000,
+            "target={target}"
+        );
+        assert_eq!(
+            count_value(&ctx, "SELECT count(*) FROM v WHERE chrom = '22'").await,
+            500,
+            "target={target}"
+        );
+    }
     Ok(())
 }
